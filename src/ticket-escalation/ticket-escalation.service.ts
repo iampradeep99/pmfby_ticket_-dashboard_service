@@ -1284,7 +1284,7 @@ export class TicketEscalationService {
         let combinedstring = insertstring + " " + valuestring;
       
       const [insertId, affectedRows] = await this.sequelize.query(combinedstring, {
-        type: this.sequelize.QueryTypes.INSERT,
+        type: QueryTypes.INSERT,
          transaction, // This option tells Sequelize to return the insert ID
       });
        
@@ -1314,7 +1314,7 @@ export class TicketEscalationService {
     valueOtherstring = valueOtherstring.substring(0, valueOtherstring.length - 1) + ";";
      let combinedOtherstring = insertotherstring + " " + valueOtherstring;
        await this.sequelize.query(combinedOtherstring, {
-      type: this.sequelize.QueryTypes.INSERT,
+      type: QueryTypes.INSERT,
       transaction,
     });
 	
