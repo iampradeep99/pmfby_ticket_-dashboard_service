@@ -1161,7 +1161,7 @@ export class TicketEscalationService {
                 ),
               };
               await this.InsertionIntoSql(sqlAssignmentData, transaction);
-              await this.InsertionIntoSqlHistory(sqlAssignmentData, transaction);
+           //   await this.InsertionIntoSqlHistory(sqlAssignmentData, transaction);
               await this.assignmentOutbox.enqueue(assignmentData, transaction);
               return true;
             },
@@ -1246,8 +1246,87 @@ export class TicketEscalationService {
     if (!district) throw new Error('Invalid districtID');
     return district.DistrictMasterID;
   }
+ async InsertionIntoSql(payload: any, transaction?: any) {
+ 
+    console.log(payload, 'ss');
 
-  async InsertionIntoSql(payload: any, transaction?: any) {
+    try {
+      let insertstring = "INSERT INTO support_ticket_assigned_review_master(SupportTicketID,TicketHistoryDate,AgentUserID,TicketStatusID,TicketDescription,IsReply,AttachmentPath,IsTicketAssigned,HasDocument,ToRole,RoleName,InsertUserID,InsertDateTime)VALUES";
+   let insertotherstring = "INSERT INTO support_ticket_assigned_role_user_master(TicketAssignedReviewHistoryID,SupportTicketID,UserID,UserName,DistrictID,MobileNo,ToRole,RoleName,InsertUserID,InsertDateTime)VALUES";
+
+    let valuestring = "";
+    let valueOtherstring = "";
+        valuestring +=
+        "(" +
+         payload.SupportTicketID +
+        ",Now()," +
+        payload.assignedBy +
+        "," +
+        payload.TicketStatusID +
+        ",'`" +
+        payload.TicketComment +
+        "`'," +
+        0 +
+        "," +
+        "''," +
+        1 +
+        "," +
+        0 +
+        ", '" +
+        payload.AssigneRoleName +
+        "'," +
+        "'" +
+        payload.AssigneRoleName +
+        "'," +
+        payload.assignedBy +
+        ",Now()),";
+      valuestring = valuestring.substring(0, valuestring.length - 1) + ";";
+        let combinedstring = insertstring + " " + valuestring;
+      
+      const [insertId, affectedRows] = await this.sequelize.query(combinedstring, {
+        type: this.sequelize.QueryTypes.INSERT,
+         transaction, // This option tells Sequelize to return the insert ID
+      });
+       
+           valueOtherstring +=
+          "(" +
+          insertId +
+          "," +
+           payload.SupportTicketID +
+          ",'" +
+         payload.assignedTo +
+          "','" +
+          payload.AssigneRoleName +
+          "','" +
+             payload.AssignedDistrictID +
+          "','" +
+          payload.AssigneeMobileNo +
+          "','" +
+          payload.AssigneRoleName +
+          "','" +
+           payload.AssigneRoleName +
+          "'," +
+          payload.assignedBy +
+          ",Now()),";
+      
+    
+
+    valueOtherstring = valueOtherstring.substring(0, valueOtherstring.length - 1) + ";";
+     let combinedOtherstring = insertotherstring + " " + valueOtherstring;
+       await this.sequelize.query(combinedOtherstring, {
+      type: this.sequelize.QueryTypes.INSERT,
+      transaction,
+    });
+	
+     
+    } catch (error) {
+      console.error('InsertionIntoSql Error:', error);
+      throw error;
+    }
+  }
+
+ 
+  async InsertionIntoSql_01_12_2026(payload: any, transaction?: any) {
     console.log(payload, 'ss');
 
     try {
