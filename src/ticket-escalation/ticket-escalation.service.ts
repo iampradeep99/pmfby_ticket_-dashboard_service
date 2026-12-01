@@ -1866,6 +1866,7 @@ async getToken() {
             AgentName: "$$record.AgentName",
             CreatedBY: "$$record.CreatedBY",
             CallingUserID: "$$record.CallingUserID",
+           GRCTagging: { $ifNull: ["$$record.GRCTagging", 0] },
 
             CreatedAt: {
               $dateToString: {
