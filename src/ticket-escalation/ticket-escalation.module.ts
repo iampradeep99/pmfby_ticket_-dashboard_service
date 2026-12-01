@@ -1,6 +1,7 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { TicketEscalationService } from './ticket-escalation.service';
 import { TicketEscalationController } from './ticket-escalation.controller';
+import { TicketAssignmentOutboxService } from './ticket-assignment-outbox.service';
 import { TicketDashboardModule } from '../ticket-dashboard/ticket-dashboard.module'; // if needed
 import { DatabaseModule } from 'src/database/database.module';
 import { RedisModule } from 'src/commonServices/redis.module';
@@ -22,7 +23,7 @@ import { CronModule } from 'src/cron/cron.module';
     CronModule,
   ],
   controllers: [TicketEscalationController],
-  providers: [TicketEscalationService],
+  providers: [TicketEscalationService, TicketAssignmentOutboxService],
   exports: [TicketEscalationService],
 })
 export class TicketEscalationModule {}
