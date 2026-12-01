@@ -7367,6 +7367,7 @@ export class TicketDashboardService {
                   CallingInsertUserID: 1,
                   CropStage: 1,
                   CategoryHeadID: 1,
+                  GRCTagging: { $ifNull: ["$$record.GRCTagging", null] },
                   Sos: 1,
                   IsSos: 1,
                   TicketNCIPDocketNo: 1,
