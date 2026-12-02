@@ -28,7 +28,10 @@ import { randomBytes } from 'crypto';
 import * as FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import * as https from 'https';
-import { TicketAssignmentOutboxService } from './ticket-assignment-outbox.service';
+import {
+  isSameAssignee,
+  TicketAssignmentOutboxService,
+} from './ticket-assignment-outbox.service';
 import {
   AssignmentReviewRecords,
   TicketRoleMappingOutboxService,
@@ -1156,7 +1159,7 @@ export class TicketEscalationService {
                   ticketId,
                   transaction,
                 );
-              if (currentAssignee === assignedTo) return false;
+              if (isSameAssignee(currentAssignee, assignedTo)) return false;
 
               const sqlAssignmentData = {
                 ...assignmentData,

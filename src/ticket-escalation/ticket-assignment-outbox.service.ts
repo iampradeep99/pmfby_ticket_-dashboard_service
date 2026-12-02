@@ -10,6 +10,17 @@ const stateTable = 'krishi_rakshak_pro.krph_ticket_assignment_outbox_state';
 type Assignee = string | number | null | undefined;
 type Assignment = Document & { SupportTicketID: number; assignedTo: Assignee };
 
+export function isSameAssignee(current: Assignee, requested: Assignee): boolean {
+  if (current === requested) return true;
+  if (typeof current === 'number' && typeof requested === 'string') {
+    return String(current) === requested;
+  }
+  if (typeof current === 'string' && typeof requested === 'number') {
+    return current === String(requested);
+  }
+  return false;
+}
+
 @Injectable()
 export class TicketAssignmentOutboxService {
   private readonly logger = new Logger(TicketAssignmentOutboxService.name);
