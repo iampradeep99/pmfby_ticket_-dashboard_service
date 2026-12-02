@@ -28,7 +28,14 @@ import { randomBytes } from 'crypto';
 import * as FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import * as https from 'https';
-import { TicketAssignmentOutboxService } from './ticket-assignment-outbox.service';
+import {
+  isSameAssignee,
+  TicketAssignmentOutboxService,
+} from './ticket-assignment-outbox.service';
+import {
+  AssignmentReviewRecords,
+  TicketRoleMappingOutboxService,
+} from './ticket-role-mapping-outbox.service';
 const Logger = require('../commonServices/logger');
 
 // import * as ExcelJS from 'exceljs';
@@ -56,6 +63,7 @@ export class TicketEscalationService {
     private readonly mailService: MailService,
     private readonly utilServices: UtilService,
     private readonly assignmentOutbox: TicketAssignmentOutboxService,
+    private readonly roleMappingOutbox: TicketRoleMappingOutboxService,
   ) {
     this.ticketCollection = this.db.collection('tickets');
     this.ticketDbCollection = this.db.collection(
@@ -1151,7 +1159,7 @@ export class TicketEscalationService {
                   ticketId,
                   transaction,
                 );
-              if (currentAssignee === assignedTo) return false;
+              if (isSameAssignee(currentAssignee, assignedTo)) return false;
 
               const sqlAssignmentData = {
                 ...assignmentData,
@@ -1160,9 +1168,16 @@ export class TicketEscalationService {
                   transaction,
                 ),
               };
-              await this.InsertionIntoSql(sqlAssignmentData, transaction);
-           //   await this.InsertionIntoSqlHistory(sqlAssignmentData, transaction);
+              const reviewRecords = await this.InsertionIntoSql(
+                sqlAssignmentData,
+                transaction,
+              );
               await this.assignmentOutbox.enqueue(assignmentData, transaction);
+              await this.roleMappingOutbox.enqueue(
+                ticketId,
+                reviewRecords,
+                transaction,
+              );
               return true;
             },
           );
@@ -1177,6 +1192,7 @@ export class TicketEscalationService {
             continue;
           }
 
+          this.roleMappingOutbox.requestSync();
           results.push({
             ticketId,
             ticketNo: ticket.SupportTicketNo,
@@ -1246,86 +1262,58 @@ export class TicketEscalationService {
     if (!district) throw new Error('Invalid districtID');
     return district.DistrictMasterID;
   }
- async InsertionIntoSql(payload: any, transaction?: any) {
- 
-    console.log(payload, 'ss');
+  async InsertionIntoSql(payload: any, transaction: Transaction) {
+    const replacements = {
+      ticketId: payload.SupportTicketID,
+      assignedBy: payload.assignedBy,
+      assignedTo: payload.assignedTo,
+      ticketStatusId: payload.TicketStatusID,
+      description: '`' + payload.TicketComment + '`',
+      role: payload.AssigneRoleName,
+      districtId: payload.AssignedDistrictID,
+      mobileNo: payload.AssigneeMobileNo,
+    };
 
-    try {
-      let insertstring = "INSERT INTO support_ticket_assigned_review_master(SupportTicketID,TicketHistoryDate,AgentUserID,TicketStatusID,TicketDescription,IsReply,AttachmentPath,IsTicketAssigned,HasDocument,ToRole,RoleName,InsertUserID,InsertDateTime)VALUES";
-   let insertotherstring = "INSERT INTO support_ticket_assigned_role_user_master(TicketAssignedReviewHistoryID,SupportTicketID,UserID,UserName,DistrictID,MobileNo,ToRole,RoleName,InsertUserID,InsertDateTime)VALUES";
-
-    let valuestring = "";
-    let valueOtherstring = "";
-        valuestring +=
-        "(" +
-         payload.SupportTicketID +
-        ",Now()," +
-        payload.assignedBy +
-        "," +
-        payload.TicketStatusID +
-        ",'`" +
-        payload.TicketComment +
-        "`'," +
-        0 +
-        "," +
-        "''," +
-        1 +
-        "," +
-        0 +
-        ", '" +
-        payload.AssigneRoleName +
-        "'," +
-        "'" +
-        payload.AssigneRoleName +
-        "'," +
-        payload.assignedBy +
-        ",Now()),";
-      valuestring = valuestring.substring(0, valuestring.length - 1) + ";";
-        let combinedstring = insertstring + " " + valuestring;
-      
-      const [insertId, affectedRows] = await this.sequelize.query(combinedstring, {
+    const [reviewId] = await this.sequelize.query(
+      `INSERT INTO support_ticket_assigned_review_master
+        (SupportTicketID, TicketHistoryDate, AgentUserID, TicketStatusID,
+         TicketDescription, IsReply, AttachmentPath, IsTicketAssigned,
+         HasDocument, ToRole, RoleName, InsertUserID, InsertDateTime)
+       VALUES (:ticketId, NOW(), :assignedBy, :ticketStatusId, :description,
+         0, '', 1, 0, :role, :role, :assignedBy, NOW())`,
+      { replacements, transaction, type: QueryTypes.INSERT },
+    );
+    const [roleUserId] = await this.sequelize.query(
+      `INSERT INTO support_ticket_assigned_role_user_master
+        (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+         DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
+       VALUES (:reviewId, :ticketId, :assignedTo, :role, :districtId, :mobileNo,
+         :role, :role, :assignedBy, NOW())`,
+      {
+        replacements: { ...replacements, reviewId },
+        transaction,
         type: QueryTypes.INSERT,
-         transaction, // This option tells Sequelize to return the insert ID
-      });
-       
-           valueOtherstring +=
-          "(" +
-          insertId +
-          "," +
-           payload.SupportTicketID +
-          ",'" +
-         payload.assignedTo +
-          "','" +
-          payload.AssigneRoleName +
-          "','" +
-             payload.AssignedDistrictID +
-          "','" +
-          payload.AssigneeMobileNo +
-          "','" +
-          payload.AssigneRoleName +
-          "','" +
-           payload.AssigneRoleName +
-          "'," +
-          payload.assignedBy +
-          ",Now()),";
-      
-    
+      },
+    );
 
-    valueOtherstring = valueOtherstring.substring(0, valueOtherstring.length - 1) + ";";
-     let combinedOtherstring = insertotherstring + " " + valueOtherstring;
-       await this.sequelize.query(combinedOtherstring, {
-      type: QueryTypes.INSERT,
-      transaction,
-    });
-	
-     
-    } catch (error) {
-      console.error('InsertionIntoSql Error:', error);
-      throw error;
+    // Replicate the stored SQL values, including generated IDs and database defaults.
+    const [review] = await this.sequelize.query<AssignmentReviewRecords['review']>(
+      `SELECT * FROM support_ticket_assigned_review_master
+       WHERE TicketAssignedReviewHistoryID = :reviewId`,
+      { replacements: { reviewId }, transaction, type: QueryTypes.SELECT },
+    );
+    const [roleUser] = await this.sequelize.query<AssignmentReviewRecords['roleUser']>(
+      `SELECT * FROM support_ticket_assigned_role_user_master
+       WHERE TicketRoleUserID = :roleUserId`,
+      { replacements: { roleUserId }, transaction, type: QueryTypes.SELECT },
+    );
+    if (!review || !roleUser) {
+      throw new Error('Could not load the inserted assignment review and user mapping');
     }
+
+    return { review, roleUser };
   }
 
- 
   async InsertionIntoSql_01_12_2026(payload: any, transaction?: any) {
     console.log(payload, 'ss');
 
@@ -1640,274 +1628,6 @@ export class TicketEscalationService {
     }
   }
 
-  /*   async RoleWiseAssignedTickets(payload: any) {
-      try {
-        if (!payload || !payload.loggedInUserId || payload?.loggedInUserId == "") {
-          return { data: [], message: { msg: "loggedInUserId is required", code: "0" } };
-        }
-  
-        const db = this.db;
-        let {
-          loggedInUserId,
-          SupportTicketNo,
-          ApplicationNo,
-          TicketHeaderID,
-          fromDate,
-          toDate,
-          page = 1,
-          limit = 20
-        } = payload;
-  
-        TicketHeaderID = TicketHeaderID ? Number(TicketHeaderID) : null;
-  
-        const collection = db.collection("Ticket_Assignment_History");
-        if (!collection) {
-          return { data: [], message: { msg: "Collection not found", code: "0" } };
-        }
-  
-        const fromDateISO = fromDate ? moment(fromDate, "YYYY-MM-DD").startOf("day").toDate() : null;
-        const toDateISO = toDate ? moment(toDate, "YYYY-MM-DD").endOf("day").toDate() : null;
-  
-        const pipeline: any[] = [
-          
-          { $match: { assignedTo: loggedInUserId} },
-          {
-            $lookup: {
-              from: "SLA_Ticket_listing",
-              localField: "SupportTicketID",
-              foreignField: "SupportTicketID",
-              as: "TicketRecords",
-            },
-          },
-          {
-            $addFields: {
-              TicketRecords: {
-                $filter: {
-                  input: "$TicketRecords",
-                  as: "ticket",
-                  cond: {
-                    $and: [
-                      SupportTicketNo ? { $eq: ["$$ticket.SupportTicketNo", SupportTicketNo] } : {},
-                      ApplicationNo ? { $eq: ["$$ticket.ApplicationNo", ApplicationNo] } : {},
-                      TicketHeaderID ? { $eq: ["$$ticket.TicketHeaderID", TicketHeaderID] } : {},
-                      fromDateISO ? { $gte: ["$$ticket.Created", fromDateISO] } : {},
-                      toDateISO ? { $lte: ["$$ticket.Created", toDateISO] } : {},
-                    ],
-                  },
-                },
-              },
-            },
-          },
-          {
-            $group: {
-              _id: "$assignedTo",
-              TicketRecords: { $push: "$TicketRecords" },
-            },
-          },
-  
-          {
-            $project: {
-              _id: 0,
-              userID: "$_id",
-              TicketRecords: {
-                $map: {
-                  input: {
-                    $reduce: {
-                      input: "$TicketRecords",
-                      initialValue: [],
-                      in: { $concatArrays: ["$$value", { $ifNull: ["$$this", []] }] },
-                    },
-                  },
-                  as: "record",
-                  in: {
-                    SupportTicketID: "$$record.SupportTicketID",
-                    CallerContactNumber: "$$record.CallerContactNumber",
-                    CallingAudioFile: "$$record.CallingAudioFile",
-                    TicketRequestorID: "$$record.TicketRequestorID",
-                    StateCodeAlpha: "$$record.StateCodeAlpha",
-                    StateMasterID: "$$record.StateMasterID",
-                    DistrictMasterID: "$$record.DistrictMasterID",
-                    VillageRequestorID: "$$record.VillageRequestorID",
-                    NyayPanchayatID: "$$record.NyayPanchayatID",
-                    NyayPanchayat: "$$record.NyayPanchayat",
-                    GramPanchayatID: "$$record.GramPanchayatID",
-                    GramPanchayat: "$$record.GramPanchayat",
-                    CallerID: "$$record.CallerID",
-                    CreationMode: "$$record.CreationMode",
-                    SupportTicketNo: "$$record.SupportTicketNo",
-                    RequestorUniqueNo: "$$record.RequestorUniqueNo",
-                    RequestorName: "$$record.RequestorName",
-                    RequestorMobileNo: "$$record.RequestorMobileNo",
-                    RequestorAccountNo: "$$record.RequestorAccountNo",
-                    RequestorAadharNo: "$$record.RequestorAadharNo",
-                    TicketCategoryID: "$$record.TicketCategoryID",
-                    CropCategoryOthers: "$$record.CropCategoryOthers",
-                    CropStageMaster: "$$record.CropStageMaster",
-                    CropStageMasterID: "$$record.CropStageMasterID",
-                    TicketHeaderID: "$$record.TicketHeaderID",
-                    SupportTicketTypeID: "$$record.SupportTicketTypeID",
-                    RequestYear: "$$record.RequestYear",
-                    RequestSeason: "$$record.RequestSeason",
-                    TicketSourceID: "$$record.TicketSourceID",
-                    TicketDescription: "$$record.TicketDescription",
-                    LossDate: "$$record.LossDate",
-                    LossTime: "$$record.LossTime",
-                    OnTimeIntimationFlag: "$$record.OnTimeIntimationFlag",
-                    VillageName: "$$record.VillageName",
-                    ApplicationCropName: "$$record.ApplicationCropName",
-                    CropName: "$$record.CropName",
-                    AREA: "$$record.AREA",
-                    DistrictRequestorID: "$$record.DistrictRequestorID",
-                    PostHarvestDate: "$$record.PostHarvestDate",
-                    TicketStatusID: "$$record.TicketStatusID",
-                    StatusUpdateTime: "$$record.StatusUpdateTime",
-                    StatusUpdateUserID: "$$record.StatusUpdateUserID",
-                    ApplicationNo: "$$record.ApplicationNo",
-                    InsuranceCompanyCode: "$$record.InsuranceCompanyCode",
-                    InsuranceCompanyID: "$$record.InsuranceCompanyID",
-                    InsurancePolicyNo: "$$record.InsurancePolicyNo",
-                    InsurancePolicyDate: "$$record.InsurancePolicyDate",
-                    InsuranceExpiryDate: "$$record.InsuranceExpiryDate",
-                    BankMasterID: "$$record.BankMasterID",
-                    AgentUserID: "$$record.AgentUserID",
-                    SchemeID: "$$record.SchemeID",
-                    AttachmentPath: "$$record.AttachmentPath",
-                    HasDocument: "$$record.HasDocument",
-                    Relation: "$$record.Relation",
-                    RelativeName: "$$record.RelativeName",
-                    SubDistrictID: "$$record.SubDistrictID",
-                    SubDistrictName: "$$record.SubDistrictName",
-                    PolicyPremium: "$$record.PolicyPremium",
-                    PolicyArea: "$$record.PolicyArea",
-                    PolicyType: "$$record.PolicyType",
-                    LandSurveyNumber: "$$record.LandSurveyNumber",
-                    LandDivisionNumber: "$$record.LandDivisionNumber",
-                    PlotVillageName: "$$record.PlotVillageName",
-                    PlotDistrictName: "$$record.PlotDistrictName",
-                    PlotStateName: "$$record.PlotStateName",
-                    ApplicationSource: "$$record.ApplicationSource",
-                    CropShare: "$$record.CropShare",
-                    IFSCCode: "$$record.IFSCCode",
-                    FarmerShare: "$$record.FarmerShare",
-                    CropSeasonName: "$$record.CropSeasonName",
-                    TicketSourceName: "$$record.TicketSourceName",
-                    TicketCategoryName: "$$record.TicketCategoryName",
-                    TicketStatus: "$$record.TicketStatus",
-                    InsuranceCompany: "$$record.InsuranceCompany",
-                    TicketTypeName: "$$record.TicketTypeName",
-                    StateMasterName: "$$record.StateMasterName",
-                    DistrictMasterName: "$$record.DistrictMasterName",
-                    TicketHeadName: "$$record.TicketHeadName",
-                    BMCGCode: "$$record.BMCGCode",
-                    BusinessRelationName: "$$record.BusinessRelationName",
-                    CropLossDetailID: "$$record.CropLossDetailID",
-                    CallingUniqueID: "$$record.CallingUniqueID",
-                    CallingInsertUserID: "$$record.CallingInsertUserID",
-                    CropStage: "$$record.CropStage",
-                    CategoryHeadID: "$$record.CategoryHeadID",
-                    Sos: "$$record.Sos",
-                    IsSos: "$$record.IsSos",
-                    TicketNCIPDocketNo: "$$record.TicketNCIPDocketNo",
-                    FilterDistrictRequestorID: "$$record.FilterDistrictRequestorID",
-                    FilterStateID: "$$record.FilterStateID",
-                    SchemeName: "$$record.SchemeName",
-                    InsertUserID: "$$record.InsertUserID",
-                    InsertIPAddress: "$$record.InsertIPAddress",
-                    UpdateUserID: "$$record.UpdateUserID",
-                    AgentName: "$$record.AgentName",
-                    CreatedBY: "$$record.CreatedBY",
-                    CallingUserID: "$$record.CallingUserID",
-                    TicketReOpenDate: {
-                      $cond: {
-                        if: { $or: [{ $eq: ["$$record.TicketReOpenDate", null] }, { $eq: ["$$record.TicketReOpenDate", ""] }] },
-                        then: null,
-                        else: {
-                          $dateToString: {
-                            date: { $toDate: "$$record.TicketReOpenDate" },
-                            format: "%Y-%m-%dT%H:%M:%S",
-                            timezone: "Asia/Kolkata",
-                          },
-                        },
-                      },
-                    },
-                    InsertDateTime: {
-                      $cond: {
-                        if: { $or: [{ $eq: ["$$record.InsertDateTime", null] }, { $eq: ["$$record.InsertDateTime", ""] }] },
-                        then: null,
-                        else: {
-                          $dateToString: {
-                            date: { $toDate: "$$record.InsertDateTime" },
-                            format: "%Y-%m-%dT%H:%M:%S",
-                            timezone: "Asia/Kolkata",
-                          },
-                        },
-                      },
-                    },
-                    UpdateDateTime: {
-                      $cond: {
-                        if: { $or: [{ $eq: ["$$record.UpdateDateTime", null] }, { $eq: ["$$record.UpdateDateTime", ""] }] },
-                        then: null,
-                        else: {
-                          $dateToString: {
-                            date: { $toDate: "$$record.UpdateDateTime" },
-                            format: "%Y-%m-%dT%H:%M:%S",
-                            timezone: "Asia/Kolkata",
-                          },
-                        },
-                      },
-                    },
-                    SowingDate: {
-                      $cond: {
-                        if: { $or: [{ $eq: ["$$record.SowingDate", null] }, { $eq: ["$$record.SowingDate", ""] }] },
-                        then: null,
-                        else: {
-                          $dateToString: {
-                            date: { $toDate: "$$record.SowingDate" },
-                            format: "%Y-%m-%dT%H:%M:%S",
-                            timezone: "Asia/Kolkata",
-                          },
-                        },
-                      },
-                    },
-                    CreatedAt: {
-                      $dateToString: {
-                        date: { $toDate: "$$record.Created" },
-                        format: "%Y-%m-%dT%H:%M:%S",
-                        timezone: "Asia/Kolkata",
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-  
-          {
-            $addFields: {
-              TicketCount: { $size: { $ifNull: ["$TicketRecords", []] } },
-            },
-          },
-          {
-            $addFields: {
-              TicketRecords: {
-                $slice: ["$TicketRecords", (Number(page) - 1) * Number(limit), Number(limit)],
-              },
-            },
-          },
-        ];
-  console.log(JSON.stringify(pipeline))
-        const data = await collection.aggregate(pipeline).toArray();
-  
-        return {
-          data: Array.isArray(data) && data.length ? data : [],
-          message: Array.isArray(data) && data.length
-            ? { msg: "Success", code: "1" }
-            : { msg: "No Record Found", code: "0" },
-        };
-      } catch (error) {
-        return { data: null, message: { msg: error?.message || "Failed", code: "0" } };
-      }
-    } */
 
   async RoleWiseAssignedTickets(payload: any) {
     try {
