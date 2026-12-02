@@ -29,6 +29,10 @@ import * as FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import * as https from 'https';
 import { TicketAssignmentOutboxService } from './ticket-assignment-outbox.service';
+import {
+  AssignmentReviewRecords,
+  TicketRoleMappingOutboxService,
+} from './ticket-role-mapping-outbox.service';
 const Logger = require('../commonServices/logger');
 
 // import * as ExcelJS from 'exceljs';
@@ -56,6 +60,7 @@ export class TicketEscalationService {
     private readonly mailService: MailService,
     private readonly utilServices: UtilService,
     private readonly assignmentOutbox: TicketAssignmentOutboxService,
+    private readonly roleMappingOutbox: TicketRoleMappingOutboxService,
   ) {
     this.ticketCollection = this.db.collection('tickets');
     this.ticketDbCollection = this.db.collection(
@@ -1160,9 +1165,16 @@ export class TicketEscalationService {
                   transaction,
                 ),
               };
-              await this.InsertionIntoSql(sqlAssignmentData, transaction);
-           //   await this.InsertionIntoSqlHistory(sqlAssignmentData, transaction);
+              const reviewRecords = await this.InsertionIntoSql(
+                sqlAssignmentData,
+                transaction,
+              );
               await this.assignmentOutbox.enqueue(assignmentData, transaction);
+              await this.roleMappingOutbox.enqueue(
+                ticketId,
+                reviewRecords,
+                transaction,
+              );
               return true;
             },
           );
@@ -1177,6 +1189,7 @@ export class TicketEscalationService {
             continue;
           }
 
+          this.roleMappingOutbox.requestSync();
           results.push({
             ticketId,
             ticketNo: ticket.SupportTicketNo,
@@ -1246,86 +1259,58 @@ export class TicketEscalationService {
     if (!district) throw new Error('Invalid districtID');
     return district.DistrictMasterID;
   }
- async InsertionIntoSql(payload: any, transaction?: any) {
- 
-    console.log(payload, 'ss');
+  async InsertionIntoSql(payload: any, transaction: Transaction) {
+    const replacements = {
+      ticketId: payload.SupportTicketID,
+      assignedBy: payload.assignedBy,
+      assignedTo: payload.assignedTo,
+      ticketStatusId: payload.TicketStatusID,
+      description: '`' + payload.TicketComment + '`',
+      role: payload.AssigneRoleName,
+      districtId: payload.AssignedDistrictID,
+      mobileNo: payload.AssigneeMobileNo,
+    };
 
-    try {
-      let insertstring = "INSERT INTO support_ticket_assigned_review_master(SupportTicketID,TicketHistoryDate,AgentUserID,TicketStatusID,TicketDescription,IsReply,AttachmentPath,IsTicketAssigned,HasDocument,ToRole,RoleName,InsertUserID,InsertDateTime)VALUES";
-   let insertotherstring = "INSERT INTO support_ticket_assigned_role_user_master(TicketAssignedReviewHistoryID,SupportTicketID,UserID,UserName,DistrictID,MobileNo,ToRole,RoleName,InsertUserID,InsertDateTime)VALUES";
-
-    let valuestring = "";
-    let valueOtherstring = "";
-        valuestring +=
-        "(" +
-         payload.SupportTicketID +
-        ",Now()," +
-        payload.assignedBy +
-        "," +
-        payload.TicketStatusID +
-        ",'`" +
-        payload.TicketComment +
-        "`'," +
-        0 +
-        "," +
-        "''," +
-        1 +
-        "," +
-        0 +
-        ", '" +
-        payload.AssigneRoleName +
-        "'," +
-        "'" +
-        payload.AssigneRoleName +
-        "'," +
-        payload.assignedBy +
-        ",Now()),";
-      valuestring = valuestring.substring(0, valuestring.length - 1) + ";";
-        let combinedstring = insertstring + " " + valuestring;
-      
-      const [insertId, affectedRows] = await this.sequelize.query(combinedstring, {
+    const [reviewId] = await this.sequelize.query(
+      `INSERT INTO support_ticket_assigned_review_master
+        (SupportTicketID, TicketHistoryDate, AgentUserID, TicketStatusID,
+         TicketDescription, IsReply, AttachmentPath, IsTicketAssigned,
+         HasDocument, ToRole, RoleName, InsertUserID, InsertDateTime)
+       VALUES (:ticketId, NOW(), :assignedBy, :ticketStatusId, :description,
+         0, '', 1, 0, :role, :role, :assignedBy, NOW())`,
+      { replacements, transaction, type: QueryTypes.INSERT },
+    );
+    const [roleUserId] = await this.sequelize.query(
+      `INSERT INTO support_ticket_assigned_role_user_master
+        (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+         DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
+       VALUES (:reviewId, :ticketId, :assignedTo, :role, :districtId, :mobileNo,
+         :role, :role, :assignedBy, NOW())`,
+      {
+        replacements: { ...replacements, reviewId },
+        transaction,
         type: QueryTypes.INSERT,
-         transaction, // This option tells Sequelize to return the insert ID
-      });
-       
-           valueOtherstring +=
-          "(" +
-          insertId +
-          "," +
-           payload.SupportTicketID +
-          ",'" +
-         payload.assignedTo +
-          "','" +
-          payload.AssigneRoleName +
-          "','" +
-             payload.AssignedDistrictID +
-          "','" +
-          payload.AssigneeMobileNo +
-          "','" +
-          payload.AssigneRoleName +
-          "','" +
-           payload.AssigneRoleName +
-          "'," +
-          payload.assignedBy +
-          ",Now()),";
-      
-    
+      },
+    );
 
-    valueOtherstring = valueOtherstring.substring(0, valueOtherstring.length - 1) + ";";
-     let combinedOtherstring = insertotherstring + " " + valueOtherstring;
-       await this.sequelize.query(combinedOtherstring, {
-      type: QueryTypes.INSERT,
-      transaction,
-    });
-	
-     
-    } catch (error) {
-      console.error('InsertionIntoSql Error:', error);
-      throw error;
+    // Replicate the stored SQL values, including generated IDs and database defaults.
+    const [review] = await this.sequelize.query<AssignmentReviewRecords['review']>(
+      `SELECT * FROM support_ticket_assigned_review_master
+       WHERE TicketAssignedReviewHistoryID = :reviewId`,
+      { replacements: { reviewId }, transaction, type: QueryTypes.SELECT },
+    );
+    const [roleUser] = await this.sequelize.query<AssignmentReviewRecords['roleUser']>(
+      `SELECT * FROM support_ticket_assigned_role_user_master
+       WHERE TicketRoleUserID = :roleUserId`,
+      { replacements: { roleUserId }, transaction, type: QueryTypes.SELECT },
+    );
+    if (!review || !roleUser) {
+      throw new Error('Could not load the inserted assignment review and user mapping');
     }
+
+    return { review, roleUser };
   }
 
- 
   async InsertionIntoSql_01_12_2026(payload: any, transaction?: any) {
     console.log(payload, 'ss');
 
