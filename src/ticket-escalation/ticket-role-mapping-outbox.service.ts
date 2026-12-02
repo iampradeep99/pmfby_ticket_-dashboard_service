@@ -5,7 +5,7 @@ import {
   OnApplicationBootstrap,
   OnModuleDestroy,
 } from '@nestjs/common';
-import { BSON, Db, Document } from 'mongodb';
+import { BSON, Db, Document, UpdateOptions } from 'mongodb';
 import { QueryTypes, Transaction } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 
@@ -122,46 +122,10 @@ export class TicketRoleMappingOutboxService
       if (!event) return;
 
       try {
-        const { review, roleUser } = BSON.EJSON.parse(
+        const records = BSON.EJSON.parse(
           event.payload,
         ) as AssignmentReviewRecords;
-        const syncedAt = new Date();
-        await this.db.client.withSession((session) =>
-          session.withTransaction(
-            async () => {
-              await this.db
-                .collection('support_ticket_assigned_review_master')
-                .updateOne(
-                  {
-                    TicketAssignedReviewHistoryID:
-                      review.TicketAssignedReviewHistoryID,
-                  },
-                  {
-                    $setOnInsert: {
-                      ...review,
-                      syncUniqueKey: `assignment-outbox:review:${review.TicketAssignedReviewHistoryID}`,
-                      syncedAt,
-                    },
-                  },
-                  { upsert: true, session },
-                );
-              await this.db
-                .collection('support_ticket_assigned_role_user_master')
-                .updateOne(
-                  { TicketRoleUserID: roleUser.TicketRoleUserID },
-                  {
-                    $setOnInsert: {
-                      ...roleUser,
-                      syncUniqueKey: `assignment-outbox:role-user:${roleUser.TicketRoleUserID}`,
-                      syncedAt,
-                    },
-                  },
-                  { upsert: true, session },
-                );
-            },
-            { timeoutMS: 10000, writeConcern: { w: 'majority' } },
-          ),
-        );
+        await this.writeMapping(records);
       } catch (error) {
         this.logger.warn(
           `Retrying role-mapping outbox event ${id} after ${error.name}`,
@@ -180,5 +144,59 @@ export class TicketRoleMappingOutboxService
         options,
       );
     });
+  }
+
+  private async writeMapping(records: AssignmentReviewRecords): Promise<void> {
+    const topology = await this.db.command({ hello: 1 }, { timeoutMS: 5000 });
+    const syncedAt = new Date();
+
+    if (topology.setName || topology.msg === 'isdbgrid') {
+      await this.db.client.withSession((session) =>
+        session.withTransaction(
+          () =>
+            this.upsertMapping(records, syncedAt, { upsert: true, session }),
+          { timeoutMS: 10000, writeConcern: { w: 'majority' } },
+        ),
+      );
+      return;
+    }
+
+    await this.upsertMapping(records, syncedAt, {
+      upsert: true,
+      timeoutMS: 5000,
+      writeConcern: { w: 1, journal: true },
+    });
+  }
+
+  private async upsertMapping(
+    { review, roleUser }: AssignmentReviewRecords,
+    syncedAt: Date,
+    options: UpdateOptions,
+  ): Promise<void> {
+    // The listing starts from the review. Publish it only after its mapping exists.
+    await this.db
+      .collection('support_ticket_assigned_role_user_master')
+      .updateOne(
+        { TicketRoleUserID: roleUser.TicketRoleUserID },
+        {
+          $setOnInsert: {
+            ...roleUser,
+            syncUniqueKey: `assignment-outbox:role-user:${roleUser.TicketRoleUserID}`,
+            syncedAt,
+          },
+        },
+        options,
+      );
+    await this.db.collection('support_ticket_assigned_review_master').updateOne(
+      { TicketAssignedReviewHistoryID: review.TicketAssignedReviewHistoryID },
+      {
+        $setOnInsert: {
+          ...review,
+          syncUniqueKey: `assignment-outbox:review:${review.TicketAssignedReviewHistoryID}`,
+          syncedAt,
+        },
+      },
+      options,
+    );
   }
 }
