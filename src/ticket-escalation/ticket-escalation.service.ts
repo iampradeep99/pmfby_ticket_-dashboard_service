@@ -67,6 +67,14 @@ const assignmentRoleIds = new Map<string, number>([
   ['DEPUTY_DIRECTOR', 3],
 ]);
 
+function assignmentRoleKeySql(column: 'review.ToRole' | 'mapping.ToRole') {
+  return `CASE BINARY ${column}
+    WHEN 'STATEADMIN' THEN 'STATE_GOVT_ADMIN'
+    WHEN 'STATEUSER' THEN 'STATE_GOVT_USER'
+    ELSE ${column}
+  END`;
+}
+
 @Injectable()
 export class TicketEscalationService {
   private logger: InstanceType<typeof Logger>;
@@ -1460,10 +1468,12 @@ export class TicketEscalationService {
       const previous = await this.getAssignedRoleMapping(
         ticketId,
         transaction,
-        current.reviewId,
+        current,
       );
-      if (!previous || isSameAssignee(current.UserID, previous.UserID)) {
-        throw new ConflictException('Ticket has no distinct previous assignee');
+      if (!previous) {
+        throw new ConflictException(
+          'No previous user or role assignment was found for this ticket.',
+        );
       }
 
       const role = previous.RoleName || previous.ToRole;
@@ -1739,30 +1749,51 @@ export class TicketEscalationService {
   private async getAssignedRoleMapping(
     ticketId: number,
     transaction: Transaction,
-    beforeReviewId: number | null = null,
+    previousTo?: AssignmentRoleMapping,
   ): Promise<AssignmentRoleMapping | undefined> {
-    const [mapping, next] = await this.sequelize.query<AssignmentRoleMapping>(
-      `SELECT review.TicketAssignedReviewHistoryID AS reviewId,
-              mapping.TicketRoleUserID, mapping.UserID, mapping.UserName,
-              mapping.ToRole, mapping.RoleName, mapping.StateID, mapping.DistrictID,
-              mapping.MobileNo
-       FROM support_ticket_assigned_review_master AS review
-       JOIN support_ticket_assigned_role_user_master AS mapping
-         ON mapping.SupportTicketID = review.SupportTicketID
-        AND mapping.TicketAssignedReviewHistoryID = review.TicketAssignedReviewHistoryID
-        AND BINARY mapping.ToRole = BINARY review.ToRole
-       WHERE review.SupportTicketID = :ticketId AND review.IsTicketAssigned = 1
-         AND mapping.UserID <> '' AND mapping.ToRole <> ''
-         AND (:beforeReviewId IS NULL OR review.TicketAssignedReviewHistoryID < :beforeReviewId)
-       ORDER BY review.TicketAssignedReviewHistoryID DESC, mapping.TicketRoleUserID DESC
-       LIMIT 2`,
+    const reviewRole = assignmentRoleKeySql('review.ToRole');
+    const mappingRole = assignmentRoleKeySql('mapping.ToRole');
+    const [mapping] = await this.sequelize.query<
+      AssignmentRoleMapping & { assigneeCount: number | string }
+    >(
+      `SELECT matched.*
+       FROM (
+         SELECT review.TicketAssignedReviewHistoryID AS reviewId,
+                mapping.TicketRoleUserID, mapping.UserID, mapping.UserName,
+                review.ToRole, mapping.RoleName, mapping.StateID, mapping.DistrictID,
+                mapping.MobileNo, ${reviewRole} AS roleKey,
+                COUNT(*) OVER (PARTITION BY review.TicketAssignedReviewHistoryID) AS assigneeCount
+         FROM support_ticket_assigned_review_master AS review
+         JOIN support_ticket_assigned_role_user_master AS mapping
+           ON mapping.SupportTicketID = review.SupportTicketID
+          AND mapping.TicketAssignedReviewHistoryID = review.TicketAssignedReviewHistoryID
+          AND BINARY (${mappingRole}) = BINARY (${reviewRole})
+         WHERE review.SupportTicketID = :ticketId AND review.IsTicketAssigned = 1
+           AND mapping.UserID <> '' AND mapping.ToRole <> ''
+           AND (:beforeReviewId IS NULL OR review.TicketAssignedReviewHistoryID < :beforeReviewId)
+       ) AS matched
+       WHERE :currentUserId IS NULL
+          OR BINARY matched.UserID <> BINARY :currentUserId
+          OR BINARY matched.roleKey <> BINARY :currentRole
+       ORDER BY matched.reviewId DESC, matched.TicketRoleUserID DESC
+       LIMIT 1`,
       {
-        replacements: { ticketId, beforeReviewId },
+        replacements: {
+          ticketId,
+          beforeReviewId: previousTo?.reviewId ?? null,
+          currentUserId: previousTo?.UserID ?? null,
+          currentRole:
+            previousTo?.ToRole === 'STATEADMIN'
+              ? 'STATE_GOVT_ADMIN'
+              : previousTo?.ToRole === 'STATEUSER'
+                ? 'STATE_GOVT_USER'
+                : previousTo?.ToRole ?? null,
+        },
         transaction,
         type: QueryTypes.SELECT,
       },
     );
-    if (mapping && next?.reviewId === mapping.reviewId) {
+    if (mapping && Number(mapping.assigneeCount) > 1) {
       throw new ConflictException(
         'Multiple assignees found for an assignment review',
       );
@@ -1817,6 +1848,7 @@ export class TicketEscalationService {
       ticketId: assignment.SupportTicketID,
       reviewId: current.reviewId,
       roleUserId: current.TicketRoleUserID,
+      toRole: current.ToRole,
       statusId: assignment.TicketStatusID,
       description: assignment.TicketComment || null,
       userName: assignment.assignToName || null,
@@ -1833,7 +1865,8 @@ export class TicketEscalationService {
     );
     await this.sequelize.query(
       `UPDATE support_ticket_assigned_role_user_master
-       SET UserName = COALESCE(:userName, UserName),
+       SET ToRole = :toRole,
+           UserName = COALESCE(:userName, UserName),
            DistrictID = COALESCE(:districtId, DistrictID),
            StateID = COALESCE(:stateId, StateID),
            MobileNo = COALESCE(:mobileNo, MobileNo)
@@ -1876,11 +1909,21 @@ export class TicketEscalationService {
       { replacements, transaction, type: QueryTypes.INSERT },
     );
     const [roleUserId] = await this.sequelize.query(
-      `INSERT INTO support_ticket_assigned_role_user_master
-        (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
-         DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
-       VALUES (:reviewId, :ticketId, :assignedTo, :username, :districtId, :mobileNo,
-         :role, :role, :assignedBy, NOW())`,
+      previousMapping
+        ? `INSERT INTO support_ticket_assigned_role_user_master
+             (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+              DistrictID, DistrictName, MobileNo, StateID, StateName, BankID,
+              BankName, BranchID, BranchName, ToRole, RoleName, InsertUserID, InsertDateTime)
+           SELECT :reviewId, SupportTicketID, UserID, UserName, DistrictID,
+                  DistrictName, MobileNo, StateID, StateName, BankID, BankName,
+                  BranchID, BranchName, :toRole, :role, :assignedBy, NOW()
+           FROM support_ticket_assigned_role_user_master
+           WHERE TicketRoleUserID = :previousMappingId AND SupportTicketID = :ticketId`
+        : `INSERT INTO support_ticket_assigned_role_user_master
+             (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+              DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
+           VALUES (:reviewId, :ticketId, :assignedTo, :username, :districtId, :mobileNo,
+                   :toRole, :role, :assignedBy, NOW())`,
       {
         replacements: {
           ...replacements,
