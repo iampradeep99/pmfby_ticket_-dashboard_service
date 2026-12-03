@@ -1539,6 +1539,7 @@ export class TicketEscalationService {
       role: payload.AssigneRoleName,
       toRole: previousMapping?.ToRole ?? payload.AssigneRoleName,
       districtId: payload.AssignedDistrictID,
+      username:payload.assignToName,
       mobileNo: payload.AssigneeMobileNo,
     };
 
@@ -1552,21 +1553,11 @@ export class TicketEscalationService {
       { replacements, transaction, type: QueryTypes.INSERT },
     );
     const [roleUserId] = await this.sequelize.query(
-      previousMapping
-        ? `INSERT INTO support_ticket_assigned_role_user_master
-            (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
-             DistrictID, DistrictName, MobileNo, StateID, StateName, BankID,
-             BankName, BranchID, BranchName, ToRole, RoleName, InsertUserID, InsertDateTime)
-           SELECT :reviewId, SupportTicketID, UserID, UserName, DistrictID,
-                  DistrictName, MobileNo, StateID, StateName, BankID, BankName,
-                  BranchID, BranchName, ToRole, RoleName, :assignedBy, NOW()
-           FROM support_ticket_assigned_role_user_master
-           WHERE TicketRoleUserID = :previousMappingId`
-        : `INSERT INTO support_ticket_assigned_role_user_master
-            (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
-             DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
-           VALUES (:reviewId, :ticketId, :assignedTo, :role, :districtId, :mobileNo,
-             :role, :role, :assignedBy, NOW())`,
+      `INSERT INTO support_ticket_assigned_role_user_master
+        (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+         DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
+       VALUES (:reviewId, :ticketId, :assignedTo, :username, :districtId, :mobileNo,
+         :role, :role, :assignedBy, NOW())`,
       {
         replacements: {
           ...replacements,
