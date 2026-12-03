@@ -1271,6 +1271,7 @@ export class TicketEscalationService {
       description: '`' + payload.TicketComment + '`',
       role: payload.AssigneRoleName,
       districtId: payload.AssignedDistrictID,
+      username:payload.assignToName,
       mobileNo: payload.AssigneeMobileNo,
     };
 
@@ -1287,7 +1288,7 @@ export class TicketEscalationService {
       `INSERT INTO support_ticket_assigned_role_user_master
         (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
          DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
-       VALUES (:reviewId, :ticketId, :assignedTo, :role, :districtId, :mobileNo,
+       VALUES (:reviewId, :ticketId, :assignedTo, :username, :districtId, :mobileNo,
          :role, :role, :assignedBy, NOW())`,
       {
         replacements: { ...replacements, reviewId },
