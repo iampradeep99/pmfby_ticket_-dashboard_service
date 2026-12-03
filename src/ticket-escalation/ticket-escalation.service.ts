@@ -67,6 +67,8 @@ const assignmentRoleIds = new Map<string, number>([
   ['DEPUTY_DIRECTOR', 3],
 ]);
 
+const assignmentRestoreActor = 'Ticket unassign API';
+
 function assignmentRoleKeySql(column: 'review.ToRole' | 'mapping.ToRole') {
   return `CASE BINARY ${column}
     WHEN 'STATEADMIN' THEN 'STATE_GOVT_ADMIN'
@@ -1485,7 +1487,7 @@ export class TicketEscalationService {
         TicketStatusID: ticket.TicketStatusID ?? null,
         TicketStatus: ticket.TicketStatus ?? null,
         assignedBy: null,
-        assignedByName: 'Ticket unassign API',
+        assignedByName: assignmentRestoreActor,
         assignedTo: previous.UserID,
         assignToName: previous.UserName ?? '',
         AssignedDate: now,
@@ -3152,19 +3154,57 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
       .trim();
   }
 
+  private getBucketAssignmentsPipeline(loginId: string | number) {
+    return [
+      {
+        $match: {
+          assignedBy: loginId.toString(),
+          SupportTicketID: { $ne: null },
+        },
+      },
+      { $sort: { AssignedDate: -1, _id: -1 } },
+      {
+        $group: {
+          _id: '$SupportTicketID',
+          latestAssignment: { $first: '$$ROOT' },
+        },
+      },
+      { $replaceRoot: { newRoot: '$latestAssignment' } },
+      {
+        $lookup: {
+          from: 'Ticket_Assignment',
+          localField: 'SupportTicketID',
+          foreignField: 'SupportTicketID',
+          pipeline: [
+            { $sort: { _assignmentOutboxId: -1, _id: -1 } },
+            { $limit: 1 },
+            { $project: { _id: 0, assignedBy: 1, assignedByName: 1 } },
+          ],
+          as: 'currentAssignment',
+        },
+      },
+      {
+        $match: {
+          currentAssignment: {
+            $not: {
+              $elemMatch: {
+                assignedBy: null,
+                assignedByName: assignmentRestoreActor,
+              },
+            },
+          },
+        },
+      },
+    ];
+  }
+
   async getBucketTicketCount(payload: any) {
     try {
       const { loginId } = payload;
       const [result] = await this.db
         .collection('Ticket_Assignment_History')
         .aggregate<{ count: number }>([
-          {
-            $match: {
-              assignedBy: loginId.toString(),
-              SupportTicketID: { $ne: null },
-            },
-          },
-          { $group: { _id: '$SupportTicketID' } },
+          ...this.getBucketAssignmentsPipeline(loginId),
           { $count: 'count' },
         ])
         .toArray();
@@ -3188,20 +3228,7 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
         code: '',
       };
       const pipeline = [
-        {
-          $match: {
-            assignedBy: loginId.toString(),
-            SupportTicketID: { $ne: null },
-          },
-        },
-        { $sort: { AssignedDate: -1, _id: -1 } },
-        {
-          $group: {
-            _id: '$SupportTicketID',
-            latestAssignment: { $first: '$$ROOT' },
-          },
-        },
-        { $replaceRoot: { newRoot: '$latestAssignment' } },
+        ...this.getBucketAssignmentsPipeline(loginId),
         { $sort: { AssignedDate: -1, _id: -1 } },
         {
           $project: {
