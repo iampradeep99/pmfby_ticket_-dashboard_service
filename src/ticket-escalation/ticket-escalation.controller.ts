@@ -145,6 +145,29 @@ export class TicketEscalationController {
     }
   }
 
+  @Post('UnassignTickets')
+  async unassignTickets(
+    @Body()
+    payload: { SupportTicketID: number | string; SupportTicketNo: string },
+    @Req() req: Request,
+    @Res({ passthrough: false }) res: Response,
+  ) {
+    const data = await this.dashboardService.unassignTicket(payload);
+    const response = await this.utilService.GZip(data);
+    return jsonResponseHandler(
+      response,
+      {
+        msg: data.alreadyRestored
+          ? 'Previous assignment already restored'
+          : 'Previous assignment restored',
+        code: '1',
+      },
+      req,
+      res,
+      () => {},
+    );
+  }
+
   @Post('UserWiseState')
   async UserWiseState(
     @Body() payload: any,

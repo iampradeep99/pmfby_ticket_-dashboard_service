@@ -37,12 +37,60 @@ export class TicketRoleMappingOutboxService
     ticketId: number,
     reviewRecords: AssignmentReviewRecords,
     transaction: Transaction,
+    restoredFromReviewId?: number,
   ): Promise<void> {
-    const payload = BSON.EJSON.stringify(reviewRecords);
+    const payload = BSON.EJSON.stringify(
+      restoredFromReviewId === undefined
+        ? reviewRecords
+        : { ...reviewRecords, restoredFromReviewId },
+    );
     await this.sequelize.query(
       `INSERT INTO ${outboxTable} (ticket_id, payload) VALUES (:ticketId, :payload)`,
       { replacements: { ticketId, payload }, transaction },
     );
+  }
+
+  async getLatestSyncedRecords(
+    ticketId: number,
+    transaction: Transaction,
+  ): Promise<AssignmentReviewRecords | undefined> {
+    const [event] = await this.sequelize.query<{
+      payload: string;
+      synced_at: Date | null;
+    }>(
+      `SELECT CAST(payload AS CHAR CHARACTER SET utf8mb4) AS payload, synced_at
+       FROM ${outboxTable}
+       WHERE ticket_id = :ticketId
+       ORDER BY id DESC LIMIT 1`,
+      {
+        replacements: { ticketId },
+        transaction,
+        type: QueryTypes.SELECT,
+      },
+    );
+    if (event?.synced_at) {
+      return BSON.EJSON.parse(event.payload) as AssignmentReviewRecords;
+    }
+  }
+
+  async isRestoredReview(
+    ticketId: number,
+    reviewId: number,
+    transaction: Transaction,
+  ): Promise<boolean> {
+    const [event] = await this.sequelize.query<{ id: number }>(
+      `SELECT id FROM ${outboxTable}
+       WHERE ticket_id = :ticketId
+         AND JSON_EXTRACT(payload, '$.restoredFromReviewId') IS NOT NULL
+         AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.review.TicketAssignedReviewHistoryID')) = :reviewId
+       LIMIT 1`,
+      {
+        replacements: { ticketId, reviewId: String(reviewId) },
+        transaction,
+        type: QueryTypes.SELECT,
+      },
+    );
+    return Boolean(event);
   }
 
   onApplicationBootstrap(): void {
