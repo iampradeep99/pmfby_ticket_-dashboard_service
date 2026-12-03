@@ -47,7 +47,9 @@ export class UtilService {
   /**
    * Compress payload to Base64 GZIP
    */
-  async GZip(payload: Record<string, unknown>): Promise<string> {
+  async GZip(
+    payload: Record<string, unknown> | number | string,
+  ): Promise<string> {
     const stringify = JSON.stringify(payload);
     const buffer = zlib.gzipSync(stringify);
     return buffer.toString('base64');

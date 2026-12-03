@@ -2800,28 +2800,24 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
   async getBucketTicketCount(payload: any) {
     try {
       const { loginId } = payload;
-      const message = {
-        msg: '',
-        code: '',
-      };
-      let count;
-
-      const ticketCount = await this.db
+      const [result] = await this.db
         .collection('Ticket_Assignment_History')
-        .find({ assignedBy: loginId.toString() })
-        .count();
-
-      if (ticketCount === 0) {
-        message['msg'] = 'Success';
-        message['code'] = '0';
-        count = ticketCount;
-      } else {
-        message['msg'] = 'Success';
-        message['code'] = '1';
-        count = ticketCount;
-      }
-
-      return { data: count, message: message };
+        .aggregate<{ count: number }>([
+          {
+            $match: {
+              assignedBy: loginId.toString(),
+              SupportTicketID: { $ne: null },
+            },
+          },
+          { $group: { _id: '$SupportTicketID' } },
+          { $count: 'count' },
+        ])
+        .toArray();
+      const count = result?.count ?? 0;
+      return {
+        data: count,
+        message: { msg: 'Success', code: count > 0 ? '1' : '0' },
+      };
     } catch (err) {
       console.log('Error while fetching bucket ticket count:', err);
       return { data: '', message: { msg: 'Error', code: '0' } };
@@ -2840,8 +2836,18 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
         {
           $match: {
             assignedBy: loginId.toString(),
+            SupportTicketID: { $ne: null },
           },
         },
+        { $sort: { AssignedDate: -1, _id: -1 } },
+        {
+          $group: {
+            _id: '$SupportTicketID',
+            latestAssignment: { $first: '$$ROOT' },
+          },
+        },
+        { $replaceRoot: { newRoot: '$latestAssignment' } },
+        { $sort: { AssignedDate: -1, _id: -1 } },
         {
           $project: {
             _id: 0,
@@ -2864,6 +2870,7 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
             from: 'SLA_Ticket_listing',
             localField: 'SupportTicketID',
             foreignField: 'SupportTicketID',
+            pipeline: [{ $sort: { _id: -1 } }, { $limit: 1 }],
             as: 'Ticket',
           },
         },
@@ -2878,6 +2885,7 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
             from: 'STATEMASTERDATA',
             localField: 'AssigneeStateID',
             foreignField: 'StateCodeAlpha',
+            pipeline: [{ $sort: { _id: -1 } }, { $limit: 1 }],
             as: 'State',
           },
         },
