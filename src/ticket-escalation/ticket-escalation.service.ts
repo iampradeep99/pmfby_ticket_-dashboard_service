@@ -1264,34 +1264,53 @@ export class TicketEscalationService {
   }
 
   async unassignTicket(payload: {
-    SupportTicketID: number | string;
+    SupportTicketID?: number | string;
     SupportTicketNo: string;
   }) {
-    const rawTicketId = payload?.SupportTicketID;
     const ticketNo = payload?.SupportTicketNo;
-    if (
-      (typeof rawTicketId !== 'number' &&
-        (typeof rawTicketId !== 'string' || !/^\d+$/.test(rawTicketId))) ||
-      typeof ticketNo !== 'string' ||
-      !ticketNo.trim()
-    ) {
-      throw new BadRequestException(
-        'SupportTicketID and SupportTicketNo are required',
-      );
-    }
-    const ticketId = Number(rawTicketId);
-    if (!Number.isSafeInteger(ticketId) || ticketId <= 0) {
-      throw new BadRequestException(
-        'SupportTicketID must be a positive integer',
-      );
+    if (typeof ticketNo !== 'string' || !ticketNo.trim()) {
+      throw new BadRequestException('SupportTicketNo is required');
     }
 
-    const ticket = await this.db.collection('SLA_Ticket_listing').findOne({
-      SupportTicketID: ticketId,
+    const filter: { SupportTicketNo: string; SupportTicketID?: number } = {
       SupportTicketNo: ticketNo.trim(),
-    });
-    if (!ticket)
-      throw new NotFoundException('Ticket ID and number do not match');
+    };
+    const rawTicketId = payload.SupportTicketID;
+    if (rawTicketId !== undefined) {
+      const numericInput =
+        typeof rawTicketId === 'number' ||
+        (typeof rawTicketId === 'string' && /^\d+$/.test(rawTicketId));
+      const requestedId = numericInput ? Number(rawTicketId) : NaN;
+      if (!Number.isSafeInteger(requestedId) || requestedId <= 0) {
+        throw new BadRequestException(
+          'SupportTicketID must be a positive integer',
+        );
+      }
+      filter.SupportTicketID = requestedId;
+    }
+
+    const [ticket, duplicate] = await this.db
+      .collection('SLA_Ticket_listing')
+      .find(filter)
+      .limit(2)
+      .toArray();
+    if (!ticket) {
+      throw new NotFoundException(
+        filter.SupportTicketID === undefined
+          ? 'Ticket number not found'
+          : 'Ticket ID and number do not match',
+      );
+    }
+    if (duplicate) {
+      throw new ConflictException('Multiple SLA records match the ticket details');
+    }
+
+    const ticketId = Number(ticket.SupportTicketID);
+    if (!Number.isSafeInteger(ticketId) || ticketId <= 0) {
+      throw new ConflictException(
+        'SLA ticket record has an invalid SupportTicketID',
+      );
+    }
 
     const restored = await this.sequelize.transaction(async (transaction) => {
       const currentAssignee = await this.assignmentOutbox.lockAndGetAssignee(

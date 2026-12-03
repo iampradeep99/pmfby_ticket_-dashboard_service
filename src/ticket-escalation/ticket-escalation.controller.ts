@@ -148,7 +148,7 @@ export class TicketEscalationController {
   @Post('UnassignTickets')
   async unassignTickets(
     @Body()
-    payload: { SupportTicketID: number | string; SupportTicketNo: string },
+    payload: { SupportTicketID?: number | string; SupportTicketNo: string },
     @Req() req: Request,
     @Res({ passthrough: false }) res: Response,
   ) {
