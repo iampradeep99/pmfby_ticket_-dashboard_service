@@ -16,6 +16,7 @@ const retryDelaySeconds = 30;
 export type AssignmentReviewRecords = {
   review: Document & { TicketAssignedReviewHistoryID: number };
   roleUser: Document & { TicketRoleUserID: number };
+  overwriteExisting?: true;
 };
 
 @Injectable()
@@ -217,34 +218,35 @@ export class TicketRoleMappingOutboxService
   }
 
   private async upsertMapping(
-    { review, roleUser }: AssignmentReviewRecords,
+    { review, roleUser, overwriteExisting }: AssignmentReviewRecords,
     syncedAt: Date,
     options: UpdateOptions,
   ): Promise<void> {
+    const mappingKey = {
+      syncUniqueKey: `assignment-outbox:role-user:${roleUser.TicketRoleUserID}`,
+    };
+    const reviewKey = {
+      syncUniqueKey: `assignment-outbox:review:${review.TicketAssignedReviewHistoryID}`,
+    };
+
     // The listing starts from the review. Publish it only after its mapping exists.
     await this.db
       .collection('support_ticket_assigned_role_user_master')
       .updateOne(
         { TicketRoleUserID: roleUser.TicketRoleUserID },
-        {
-          $setOnInsert: {
-            ...roleUser,
-            syncUniqueKey: `assignment-outbox:role-user:${roleUser.TicketRoleUserID}`,
-            syncedAt,
-          },
-        },
+        overwriteExisting
+          ? { $set: { ...roleUser, syncedAt }, $setOnInsert: mappingKey }
+          : { $setOnInsert: { ...roleUser, ...mappingKey, syncedAt } },
         options,
       );
-    await this.db.collection('support_ticket_assigned_review_master').updateOne(
-      { TicketAssignedReviewHistoryID: review.TicketAssignedReviewHistoryID },
-      {
-        $setOnInsert: {
-          ...review,
-          syncUniqueKey: `assignment-outbox:review:${review.TicketAssignedReviewHistoryID}`,
-          syncedAt,
-        },
-      },
-      options,
-    );
+    await this.db
+      .collection('support_ticket_assigned_review_master')
+      .updateOne(
+        { TicketAssignedReviewHistoryID: review.TicketAssignedReviewHistoryID },
+        overwriteExisting
+          ? { $set: { ...review, syncedAt }, $setOnInsert: reviewKey }
+          : { $setOnInsert: { ...review, ...reviewKey, syncedAt } },
+        options,
+      );
   }
 }

@@ -127,17 +127,9 @@ export class TicketEscalationController {
     @Res({ passthrough: false }) res: Response,
   ) {
     try {
-      const { data, message }: any =
+      const { data, message } =
         await this.dashboardService.AssignTicketService(payload);
-      console.log(message);
-      const responseData = {
-        summary: data.summary,
-        details: data.details,
-      };
-
-      const compressedData = responseData
-        ? await this.utilService.GZip(data)
-        : null;
+      const compressedData = await this.utilService.GZip(data);
 
       return jsonResponseHandler(compressedData, message, req, res, () => {});
     } catch (err) {
