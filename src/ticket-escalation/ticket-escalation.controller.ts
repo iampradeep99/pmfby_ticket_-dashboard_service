@@ -123,28 +123,22 @@ async InsuranceTicketListing(
   }
 }
 
-@Post('AssignTickets')
-async AssignTickets(
-  @Body() payload: any,
-  @Req() req: Request,
-  @Res({ passthrough: false }) res: Response
-) {
-  try {
-    const {data, message} :any = await this.dashboardService.AssignTicketService(payload);
-console.log(message)
-    const responseData = {
-      summary: data.summary,
-      details: data.details, 
-    };
+  @Post('AssignTickets')
+  async AssignTickets(
+    @Body() payload: any,
+    @Req() req: Request,
+    @Res({ passthrough: false }) res: Response,
+  ) {
+    try {
+      const { data, message } =
+        await this.dashboardService.AssignTicketService(payload);
+      const compressedData = await this.utilService.GZip(data);
 
-    const compressedData = responseData ? await this.utilService.GZip(data) : null;
-
-    return jsonResponseHandler(compressedData, message, req, res, () => {});
-  } catch (err) {
-    return jsonErrorHandler(err, req, res, () => {});
+      return jsonResponseHandler(compressedData, message, req, res, () => {});
+    } catch (err) {
+      return jsonErrorHandler(err, req, res, () => {});
+    }
   }
-}
-
 
   @Post('UserWiseState')
 async UserWiseState(
