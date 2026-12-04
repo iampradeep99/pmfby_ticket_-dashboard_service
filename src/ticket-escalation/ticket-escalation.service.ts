@@ -1119,6 +1119,7 @@ export class TicketEscalationService {
         mobileNo,
         districtID,
         ticketDescription,
+        hasDocument,
       } = payload || {};
 
       if (typeof ticketIds !== 'string' || !ticketIds.trim()) {
@@ -1191,6 +1192,7 @@ export class TicketEscalationService {
             TicketComment: ticketDescription || '',
             PreviousRoleId: previousRoleName,
             PreviousRoleName: roleMap[previousRoleName],
+            HasDocument=hasDocument
           };
 
           const overwritten = await this.sequelize.transaction(
@@ -1899,6 +1901,7 @@ export class TicketEscalationService {
       districtId: payload.AssignedDistrictID,
       username: payload.assignToName,
       mobileNo: payload.AssigneeMobileNo,
+      hasDocument: payload.HasDocument,
     };
 
     const [reviewId] = await this.sequelize.query(
@@ -1907,7 +1910,7 @@ export class TicketEscalationService {
          TicketDescription, IsReply, AttachmentPath, IsTicketAssigned,
          HasDocument, ToRole, RoleName, InsertUserID, InsertDateTime)
        VALUES (:ticketId, NOW(), :assignedBy, :ticketStatusId, :description,
-         0, '', 1, 0, :toRole, :role, :assignedBy, NOW())`,
+         0, '', 1, :hasDocument, :toRole, :role, :assignedBy, NOW())`,
       { replacements, transaction, type: QueryTypes.INSERT },
     );
     const [roleUserId] = await this.sequelize.query(
