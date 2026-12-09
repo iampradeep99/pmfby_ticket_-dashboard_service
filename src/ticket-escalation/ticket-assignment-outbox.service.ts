@@ -10,6 +10,20 @@ const stateTable = 'krishi_rakshak_pro.krph_ticket_assignment_outbox_state';
 type Assignee = string | number | null | undefined;
 type Assignment = Document & { SupportTicketID: number; assignedTo: Assignee };
 
+export function isSameAssignee(
+  current: Assignee,
+  requested: Assignee,
+): boolean {
+  if (current === requested) return true;
+  if (typeof current === 'number' && typeof requested === 'string') {
+    return String(current) === requested;
+  }
+  if (typeof current === 'string' && typeof requested === 'number') {
+    return current === String(requested);
+  }
+  return false;
+}
+
 @Injectable()
 export class TicketAssignmentOutboxService {
   private readonly logger = new Logger(TicketAssignmentOutboxService.name);
@@ -30,7 +44,9 @@ export class TicketAssignmentOutboxService {
        ON DUPLICATE KEY UPDATE ticket_id = ticket_id`,
       { replacements, transaction },
     );
-    const [state] = await this.sequelize.query<{ last_assignee: string | null }>(
+    const [state] = await this.sequelize.query<{
+      last_assignee: string | null;
+    }>(
       `SELECT last_assignee FROM ${stateTable} WHERE ticket_id = :ticketId FOR UPDATE`,
       { replacements, transaction, type: QueryTypes.SELECT },
     );
@@ -39,18 +55,24 @@ export class TicketAssignmentOutboxService {
     }
 
     // The first outbox assignment must still recognize the existing MongoDB assignee.
-    const current = await this.db.collection('Ticket_Assignment').findOne(
-      { SupportTicketID: ticketId },
-      { projection: { assignedTo: 1 }, timeoutMS: 5000 },
-    );
+    const current = await this.db
+      .collection('Ticket_Assignment')
+      .findOne(
+        { SupportTicketID: ticketId },
+        { projection: { assignedTo: 1 }, timeoutMS: 5000 },
+      );
     return current?.assignedTo;
   }
 
-  async enqueue(assignment: Assignment, transaction: Transaction): Promise<void> {
+  async enqueue(
+    assignment: Assignment,
+    transaction: Transaction,
+    overwriteCurrent = false,
+  ): Promise<void> {
     const ticketId = assignment.SupportTicketID;
     const payload = BSON.EJSON.stringify({
       assignment,
-      historyId: new ObjectId(),
+      historyId: overwriteCurrent ? null : new ObjectId(),
     });
     await this.sequelize.query(
       `INSERT INTO ${outboxTable} (ticket_id, payload) VALUES (:ticketId, :payload)`,
@@ -109,7 +131,7 @@ export class TicketAssignmentOutboxService {
       try {
         const { assignment, historyId } = BSON.EJSON.parse(event.payload) as {
           assignment: Assignment;
-          historyId: ObjectId;
+          historyId: ObjectId | null;
         };
         const sequence = BSON.Long.fromString(id);
         const { UpdatedDate, ...historyAssignment } = assignment;
@@ -118,16 +140,18 @@ export class TicketAssignmentOutboxService {
           UpdatedDate,
           _assignmentOutboxId: sequence,
         };
-        await this.db.collection('Ticket_Assignment_History').updateOne(
-          { _id: historyId },
-          {
-            $setOnInsert: {
-              ...historyAssignment,
-              CreatedDate: assignment.AssignedDate,
+        if (historyId) {
+          await this.db.collection('Ticket_Assignment_History').updateOne(
+            { _id: historyId },
+            {
+              $setOnInsert: {
+                ...historyAssignment,
+                CreatedDate: assignment.AssignedDate,
+              },
             },
-          },
-          { upsert: true, timeoutMS: 5000 },
-        );
+            { upsert: true, timeoutMS: 5000 },
+          );
+        }
         await this.db.collection('Ticket_Assignment').updateOne(
           { SupportTicketID: assignment.SupportTicketID },
           [
@@ -135,10 +159,7 @@ export class TicketAssignmentOutboxService {
               $replaceWith: {
                 $cond: [
                   {
-                    $gt: [
-                      sequence,
-                      { $ifNull: ['$_assignmentOutboxId', 0] },
-                    ],
+                    $gt: [sequence, { $ifNull: ['$_assignmentOutboxId', 0] }],
                   },
                   {
                     $mergeObjects: ['$$ROOT', { $literal: currentAssignment }],

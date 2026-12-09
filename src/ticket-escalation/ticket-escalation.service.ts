@@ -1,4 +1,10 @@
-import { Injectable, Inject } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Inject,
+  NotFoundException,
+} from '@nestjs/common';
 import * as streamBuffers from 'stream-buffers';
 import { Db, Collection } from 'mongodb';
 import * as NodeCache from 'node-cache';
@@ -28,10 +34,48 @@ import { randomBytes } from 'crypto';
 import * as FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import * as https from 'https';
-import { TicketAssignmentOutboxService } from './ticket-assignment-outbox.service';
+import {
+  isSameAssignee,
+  TicketAssignmentOutboxService,
+} from './ticket-assignment-outbox.service';
+import {
+  AssignmentReviewRecords,
+  TicketRoleMappingOutboxService,
+} from './ticket-role-mapping-outbox.service';
 const Logger = require('../commonServices/logger');
 
 // import * as ExcelJS from 'exceljs';
+
+type AssignmentRoleMapping = {
+  reviewId: number;
+  TicketRoleUserID: number;
+  UserID: string;
+  UserName: string | null;
+  ToRole: string;
+  RoleName: string | null;
+  StateID: string | null;
+  DistrictID: string | null;
+  MobileNo: string | null;
+};
+
+const assignmentRoleIds = new Map<string, number>([
+  ['INSURANCE_COMPANY', 0],
+  ['STATE_GOVT_ADMIN', 1],
+  ['STATEADMIN', 1],
+  ['STATE_GOVT_USER', 2],
+  ['STATEUSER', 2],
+  ['DEPUTY_DIRECTOR', 3],
+]);
+
+const assignmentRestoreActor = 'Ticket unassign API';
+
+function assignmentRoleKeySql(column: 'review.ToRole' | 'mapping.ToRole') {
+  return `CASE BINARY ${column}
+    WHEN 'STATEADMIN' THEN 'STATE_GOVT_ADMIN'
+    WHEN 'STATEUSER' THEN 'STATE_GOVT_USER'
+    ELSE ${column}
+  END`;
+}
 
 @Injectable()
 export class TicketEscalationService {
@@ -56,6 +100,7 @@ export class TicketEscalationService {
     private readonly mailService: MailService,
     private readonly utilServices: UtilService,
     private readonly assignmentOutbox: TicketAssignmentOutboxService,
+    private readonly roleMappingOutbox: TicketRoleMappingOutboxService,
   ) {
     this.ticketCollection = this.db.collection('tickets');
     this.ticketDbCollection = this.db.collection(
@@ -1074,12 +1119,16 @@ export class TicketEscalationService {
         mobileNo,
         districtID,
         ticketDescription,
+        hasDocument,
       } = payload || {};
 
-      if (!ticketIds) {
+      if (typeof ticketIds !== 'string' || !ticketIds.trim()) {
         return {
           data: {},
-          message: { msg: 'ticketIds is required.', code: '0' },
+          message: {
+            msg: 'Provide ticketIds as a comma-separated list of ticket IDs.',
+            code: '0',
+          },
         };
       }
 
@@ -1116,7 +1165,8 @@ export class TicketEscalationService {
             results.push({
               ticketId,
               status: 'Failed',
-              reason: 'Ticket not found',
+              reasonCode: 'TICKET_NOT_FOUND',
+              reason: 'Ticket not found.',
             });
             continue;
           }
@@ -1142,17 +1192,16 @@ export class TicketEscalationService {
             TicketComment: ticketDescription || '',
             PreviousRoleId: previousRoleName,
             PreviousRoleName: roleMap[previousRoleName],
+            HasDocument=hasDocument
           };
 
-          const assigned = await this.sequelize.transaction(
+          const overwritten = await this.sequelize.transaction(
             async (transaction) => {
               const currentAssignee =
                 await this.assignmentOutbox.lockAndGetAssignee(
                   ticketId,
                   transaction,
                 );
-              if (currentAssignee === assignedTo) return false;
-
               const sqlAssignmentData = {
                 ...assignmentData,
                 AssignedDistrictID: await this.resolveSqlDistrictId(
@@ -1160,34 +1209,122 @@ export class TicketEscalationService {
                   transaction,
                 ),
               };
-              await this.InsertionIntoSql(sqlAssignmentData, transaction);
-              await this.InsertionIntoSqlHistory(sqlAssignmentData, transaction);
+
+              if (
+                currentAssignee != null &&
+                isSameAssignee(currentAssignee, assignedTo)
+              ) {
+                const latestSqlMapping = await this.getAssignedRoleMapping(
+                  ticketId,
+                  transaction,
+                );
+                const current =
+                  latestSqlMapping &&
+                  isSameAssignee(latestSqlMapping.UserID, currentAssignee)
+                    ? latestSqlMapping
+                    : await this.restoreCurrentSqlMapping(
+                        ticketId,
+                        currentAssignee,
+                        latestSqlMapping?.reviewId ?? 0,
+                        transaction,
+                      );
+                if (!current) {
+                  throw new ConflictException(
+                    'The current assignment mapping could not be verified for an update.',
+                  );
+                }
+                const currentRole = current.RoleName || current.ToRole;
+                const currentRoleId =
+                  assignmentRoleIds.get(currentRole) ??
+                  assignmentRoleIds.get(current.ToRole);
+                const requestedRole = assignmentData.AssigneRoleName;
+                const sameRole =
+                  !requestedRole ||
+                  requestedRole === currentRole ||
+                  requestedRole === current.ToRole ||
+                  (currentRoleId !== undefined &&
+                    currentRoleId === Number(roleName));
+                if (sameRole) {
+                  const records = await this.updateAssignmentDetails(
+                    sqlAssignmentData,
+                    current,
+                    transaction,
+                  );
+                  await this.assignmentOutbox.enqueue(
+                    {
+                      SupportTicketID: ticketId,
+                      SupportTicketNo: ticket.SupportTicketNo,
+                      assignedTo: current.UserID,
+                      assignToName: records.roleUser.UserName ?? '',
+                      AssignedDate: records.review.TicketHistoryDate ?? now,
+                      UpdatedDate: now,
+                      TicketStatusID: assignmentData.TicketStatusID,
+                      TicketStatus: assignmentData.TicketStatus,
+                      TicketComment: records.review.TicketDescription ?? '',
+                      AssigneeStateID: records.roleUser.StateID ?? '',
+                      AssignedDistrictID:
+                        districtID || records.roleUser.DistrictID || '',
+                      AssigneeMobileNo: records.roleUser.MobileNo ?? '',
+                      AssigneRoleName: currentRole,
+                      AssigneeRoleID: currentRoleId ?? null,
+                    },
+                    transaction,
+                    true,
+                  );
+                  await this.roleMappingOutbox.enqueue(
+                    ticketId,
+                    { ...records, overwriteExisting: true },
+                    transaction,
+                  );
+                  return true;
+                }
+              }
+
+              const records = await this.InsertionIntoSql(
+                sqlAssignmentData,
+                transaction,
+              );
               await this.assignmentOutbox.enqueue(assignmentData, transaction);
-              return true;
+              await this.roleMappingOutbox.enqueue(
+                ticketId,
+                records,
+                transaction,
+              );
+              return false;
             },
           );
 
-          if (!assigned) {
-            results.push({
-              ticketId,
-              ticketNo: ticket.SupportTicketNo,
-              status: 'Failed',
-              reason: 'Ticket already assigned to this user',
-            });
-            continue;
-          }
-
+          this.roleMappingOutbox.requestSync();
           results.push({
             ticketId,
             ticketNo: ticket.SupportTicketNo,
             status: 'Success',
-            reason: 'Assigned successfully',
+            reasonCode: overwritten ? 'ASSIGNMENT_UPDATED' : 'ASSIGNED',
+            reason: overwritten
+              ? 'Existing assignment updated.'
+              : 'Assigned successfully.',
           });
-        } catch (err: any) {
+        } catch (error) {
+          const validationError = error instanceof BadRequestException;
+          const conflict = error instanceof ConflictException;
+          if (!validationError && !conflict) {
+            console.error('Ticket assignment failed', {
+              ticketId,
+              errorCode: error?.original?.code ?? error?.code ?? error?.name,
+            });
+          }
           results.push({
             ticketId,
-            status: 'Error',
-            reason: err.message || 'Unexpected error',
+            status: validationError || conflict ? 'Failed' : 'Error',
+            reasonCode: validationError
+              ? 'INVALID_DISTRICT'
+              : conflict
+                ? 'ASSIGNMENT_CONFLICT'
+                : 'ASSIGNMENT_ERROR',
+            reason:
+              validationError || conflict
+                ? error.message
+                : 'Unable to save this assignment. Please try again.',
           });
         }
       }
@@ -1195,7 +1332,7 @@ export class TicketEscalationService {
       const successCount = results.filter((r) => r.status === 'Success').length;
 
       for (const item of results) {
-        if (item.status === 'Success') {
+        if (item.reasonCode === 'ASSIGNED') {
           await this.sendSMSToUser({
             ticket: item.ticketNo,
             mobileNO: item.AssigneeMobileNo,
@@ -1204,20 +1341,468 @@ export class TicketEscalationService {
         }
       }
 
+      const failedCount = results.length - successCount;
+      let responseMessage = 'Success';
+      if (
+        !successCount &&
+        results.every((item) => item.reason === results[0].reason)
+      ) {
+        responseMessage = results[0].reason;
+      } else if (failedCount > 0) {
+        const verb = results.some(
+          (item) => item.reasonCode === 'ASSIGNMENT_UPDATED',
+        )
+          ? 'Processed'
+          : 'Assigned';
+        responseMessage = `${verb} ${successCount} of ${results.length} tickets. Check per-ticket results for details.`;
+      } else if (
+        results.every((item) => item.reasonCode === 'ASSIGNMENT_UPDATED')
+      ) {
+        responseMessage =
+          results.length === 1
+            ? 'Existing assignment updated.'
+            : `Updated ${results.length} existing assignments.`;
+      }
       return {
         data: {
           totalTickets: results.length,
           successCount,
-          failedCount: results.length - successCount,
+          failedCount,
+          details: results,
         },
+        message: { msg: responseMessage, code: successCount ? '1' : '0' },
+      };
+    } catch (error) {
+      console.error('Ticket assignment request failed', error?.name);
+      return {
+        data: {},
         message: {
-          msg: successCount ? 'Success' : 'All Failed',
-          code: successCount ? '1' : '0',
+          msg: 'Unable to process the assignment request. Please try again.',
+          code: '0',
         },
       };
-    } catch (err) {
-      console.log(err);
     }
+  }
+
+  async unassignTicket(payload: {
+    SupportTicketID?: number | string;
+    SupportTicketNo: string;
+  }) {
+    const ticketNo = payload?.SupportTicketNo;
+    if (typeof ticketNo !== 'string' || !ticketNo.trim()) {
+      throw new BadRequestException('SupportTicketNo is required');
+    }
+
+    const filter: { SupportTicketNo: string; SupportTicketID?: number } = {
+      SupportTicketNo: ticketNo.trim(),
+    };
+    const rawTicketId = payload.SupportTicketID;
+    if (rawTicketId !== undefined) {
+      const numericInput =
+        typeof rawTicketId === 'number' ||
+        (typeof rawTicketId === 'string' && /^\d+$/.test(rawTicketId));
+      const requestedId = numericInput ? Number(rawTicketId) : NaN;
+      if (!Number.isSafeInteger(requestedId) || requestedId <= 0) {
+        throw new BadRequestException(
+          'SupportTicketID must be a positive integer',
+        );
+      }
+      filter.SupportTicketID = requestedId;
+    }
+
+    const [ticket, duplicate] = await this.db
+      .collection('SLA_Ticket_listing')
+      .find(filter)
+      .limit(2)
+      .toArray();
+    if (!ticket) {
+      throw new NotFoundException(
+        filter.SupportTicketID === undefined
+          ? 'Ticket number not found'
+          : 'Ticket ID and number do not match',
+      );
+    }
+    if (duplicate) {
+      throw new ConflictException('Multiple SLA records match the ticket details');
+    }
+
+    const ticketId = Number(ticket.SupportTicketID);
+    if (!Number.isSafeInteger(ticketId) || ticketId <= 0) {
+      throw new ConflictException(
+        'SLA ticket record has an invalid SupportTicketID',
+      );
+    }
+
+    const restored = await this.sequelize.transaction(async (transaction) => {
+      const currentAssignee = await this.assignmentOutbox.lockAndGetAssignee(
+        ticketId,
+        transaction,
+      );
+      const latestSqlMapping = await this.getAssignedRoleMapping(ticketId, transaction);
+      if (!latestSqlMapping) {
+        throw new ConflictException('Ticket has no mapped assignment');
+      }
+      const current =
+        currentAssignee == null || isSameAssignee(currentAssignee, latestSqlMapping.UserID)
+          ? latestSqlMapping
+          : await this.getSyncedCurrentRoleMapping(
+              ticketId,
+              currentAssignee,
+              latestSqlMapping.reviewId,
+              transaction,
+            );
+      if (!current) {
+        throw new ConflictException('Current assignment and role mapping differ');
+      }
+
+      if (
+        await this.roleMappingOutbox.isRestoredReview(
+          ticketId,
+          current.reviewId,
+          transaction,
+        )
+      ) {
+        return {
+          to: current,
+          reviewId: current.reviewId,
+          alreadyRestored: true,
+        };
+      }
+
+      const previous = await this.getAssignedRoleMapping(
+        ticketId,
+        transaction,
+        current,
+      );
+      if (!previous) {
+        throw new ConflictException(
+          'No previous user or role assignment was found for this ticket.',
+        );
+      }
+
+      const role = previous.RoleName || previous.ToRole;
+      const previousRole = current.RoleName || current.ToRole;
+      const now = new Date();
+      const assignment = {
+        SupportTicketID: ticketId,
+        SupportTicketNo: ticket.SupportTicketNo,
+        TicketStatusID: ticket.TicketStatusID ?? null,
+        TicketStatus: ticket.TicketStatus ?? null,
+        assignedBy: null,
+        assignedByName: assignmentRestoreActor,
+        assignedTo: previous.UserID,
+        assignToName: previous.UserName ?? '',
+        AssignedDate: now,
+        UpdatedDate: now,
+        AssigneeStateID: previous.StateID ?? '',
+        AssignedDistrictID: previous.DistrictID ?? '',
+        AssigneeMobileNo: previous.MobileNo ?? '',
+        AssigneRoleName: role,
+        AssigneeRoleID:
+          assignmentRoleIds.get(role) ??
+          assignmentRoleIds.get(previous.ToRole) ??
+          null,
+        InsuranceCompanyId: ticket.InsuranceCompanyID,
+        InsuranceCompanyName: ticket.InsuranceCompany,
+        TicketComment: `Returned to the previous assignee from review ${current.reviewId}`,
+        PreviousRoleId:
+          assignmentRoleIds.get(previousRole) ??
+          assignmentRoleIds.get(current.ToRole) ??
+          null,
+        PreviousRoleName: previousRole,
+      };
+      const records = await this.InsertionIntoSql(
+        assignment,
+        transaction,
+        previous,
+      );
+      if (
+        records.review.TicketAssignedReviewHistoryID <= current.reviewId ||
+        records.roleUser.TicketRoleUserID <= current.TicketRoleUserID
+      ) {
+        throw new ConflictException('Restored assignment IDs must be newer than the current assignment');
+      }
+      await this.assignmentOutbox.enqueue(assignment, transaction);
+      await this.roleMappingOutbox.enqueue(
+        ticketId,
+        records,
+        transaction,
+        current.reviewId,
+      );
+      return {
+        to: previous,
+        reviewId: records.review.TicketAssignedReviewHistoryID,
+        alreadyRestored: false,
+      };
+    });
+
+    this.roleMappingOutbox.requestSync();
+    return {
+      SupportTicketID: ticketId,
+      SupportTicketNo: ticket.SupportTicketNo,
+      restoredUserId: restored.to.UserID,
+      restoredRole: restored.to.ToRole,
+      reviewId: restored.reviewId,
+      alreadyRestored: restored.alreadyRestored,
+    };
+  }
+
+  private async getSyncedCurrentRoleMapping(
+    ticketId: number,
+    currentAssignee: string | number,
+    latestSqlReviewId: number,
+    transaction: Transaction,
+  ): Promise<AssignmentRoleMapping | undefined> {
+    const records = await this.getVerifiedOutboxAssignment(
+      ticketId,
+      currentAssignee,
+      latestSqlReviewId,
+      transaction,
+    );
+    if (!records) return;
+    const { review, roleUser } = records;
+    const reviewId = review.TicketAssignedReviewHistoryID;
+
+    const latestMongoReview = await this.db
+      .collection('support_ticket_assigned_review_master')
+      .findOne(
+        { SupportTicketID: ticketId, IsTicketAssigned: 1 },
+        {
+          sort: { TicketHistoryDate: -1, InsertDateTime: -1, _id: -1 },
+          projection: { TicketAssignedReviewHistoryID: 1, ToRole: 1 },
+        },
+      );
+    if (
+      latestMongoReview?.TicketAssignedReviewHistoryID !== reviewId ||
+      latestMongoReview.ToRole !== review.ToRole
+    ) {
+      return;
+    }
+
+    const publishedMapping = await this.db
+      .collection<AssignmentRoleMapping>(
+        'support_ticket_assigned_role_user_master',
+      )
+      .findOne({
+        SupportTicketID: ticketId,
+        TicketRoleUserID: roleUser.TicketRoleUserID,
+        TicketAssignedReviewHistoryID: reviewId,
+        UserID: roleUser.UserID,
+        ToRole: review.ToRole,
+      });
+    if (!publishedMapping) return;
+    return { ...publishedMapping, reviewId };
+  }
+
+  private async getVerifiedOutboxAssignment(
+    ticketId: number,
+    currentAssignee: string | number,
+    latestSqlReviewId: number,
+    transaction: Transaction,
+  ): Promise<AssignmentReviewRecords | undefined> {
+    const records = await this.roleMappingOutbox.getLatestSyncedRecords(
+      ticketId,
+      transaction,
+    );
+    if (!records) return;
+    const { review, roleUser } = records;
+    const reviewId = review?.TicketAssignedReviewHistoryID;
+
+    // The latest synced event must identify the same current assignee and ticket.
+    if (
+      !Number.isSafeInteger(reviewId) ||
+      reviewId <= latestSqlReviewId ||
+      review.SupportTicketID !== ticketId ||
+      review.IsTicketAssigned !== 1 ||
+      typeof review.ToRole !== 'string' ||
+      !review.ToRole ||
+      roleUser?.SupportTicketID !== ticketId ||
+      roleUser.TicketAssignedReviewHistoryID !== reviewId ||
+      roleUser.ToRole !== review.ToRole ||
+      !Number.isSafeInteger(roleUser.TicketRoleUserID) ||
+      !isSameAssignee(currentAssignee, roleUser.UserID)
+    ) {
+      return;
+    }
+    return records;
+  }
+
+  private async restoreCurrentSqlMapping(
+    ticketId: number,
+    currentAssignee: string | number,
+    latestSqlReviewId: number,
+    transaction: Transaction,
+  ): Promise<AssignmentRoleMapping | undefined> {
+    const records = await this.getVerifiedOutboxAssignment(
+      ticketId,
+      currentAssignee,
+      latestSqlReviewId,
+      transaction,
+    );
+    if (!records) return;
+    const { review, roleUser } = records;
+    const reviewId = review.TicketAssignedReviewHistoryID;
+    const roleUserId = roleUser.TicketRoleUserID;
+
+    const mongoReviews = this.db.collection(
+      'support_ticket_assigned_review_master',
+    );
+    const mongoMappings = this.db.collection(
+      'support_ticket_assigned_role_user_master',
+    );
+    const [latestMongoReview, existingMongoReview, existingMongoMapping] =
+      await Promise.all([
+        mongoReviews.findOne(
+          { SupportTicketID: ticketId, IsTicketAssigned: 1 },
+          {
+            sort: { TicketHistoryDate: -1, InsertDateTime: -1, _id: -1 },
+            projection: { TicketAssignedReviewHistoryID: 1 },
+          },
+        ),
+        mongoReviews.findOne(
+          { TicketAssignedReviewHistoryID: reviewId },
+          {
+            projection: { SupportTicketID: 1, ToRole: 1, IsTicketAssigned: 1 },
+          },
+        ),
+        mongoMappings.findOne(
+          { TicketRoleUserID: roleUserId },
+          {
+            projection: {
+              SupportTicketID: 1,
+              TicketAssignedReviewHistoryID: 1,
+              UserID: 1,
+              ToRole: 1,
+            },
+          },
+        ),
+      ]);
+    if (
+      latestMongoReview?.TicketAssignedReviewHistoryID > reviewId ||
+      (existingMongoReview &&
+        (existingMongoReview.SupportTicketID !== ticketId ||
+          existingMongoReview.IsTicketAssigned !== 1 ||
+          existingMongoReview.ToRole !== review.ToRole)) ||
+      (existingMongoMapping &&
+        (existingMongoMapping.SupportTicketID !== ticketId ||
+          existingMongoMapping.TicketAssignedReviewHistoryID !== reviewId ||
+          existingMongoMapping.ToRole !== review.ToRole ||
+          !isSameAssignee(existingMongoMapping.UserID, currentAssignee)))
+    ) {
+      return;
+    }
+
+    const [existingReview] = await this.sequelize.query<
+      AssignmentReviewRecords['review']
+    >(
+      `SELECT SupportTicketID, ToRole, IsTicketAssigned
+       FROM support_ticket_assigned_review_master
+       WHERE TicketAssignedReviewHistoryID = :reviewId FOR UPDATE`,
+      { replacements: { reviewId }, transaction, type: QueryTypes.SELECT },
+    );
+    const [existingMapping] = await this.sequelize.query<
+      AssignmentReviewRecords['roleUser']
+    >(
+      `SELECT SupportTicketID, TicketAssignedReviewHistoryID, UserID, ToRole
+       FROM support_ticket_assigned_role_user_master
+       WHERE TicketRoleUserID = :roleUserId FOR UPDATE`,
+      { replacements: { roleUserId }, transaction, type: QueryTypes.SELECT },
+    );
+    if (
+      (existingReview &&
+        (existingReview.SupportTicketID !== ticketId ||
+          existingReview.IsTicketAssigned !== 1 ||
+          existingReview.ToRole !== review.ToRole)) ||
+      (existingMapping &&
+        (existingMapping.SupportTicketID !== ticketId ||
+          existingMapping.TicketAssignedReviewHistoryID !== reviewId ||
+          existingMapping.ToRole !== review.ToRole ||
+          !isSameAssignee(existingMapping.UserID, currentAssignee)))
+    ) {
+      return;
+    }
+
+    const queryInterface = this.sequelize.getQueryInterface();
+    if (!existingReview) {
+      await queryInterface.bulkInsert(
+        'support_ticket_assigned_review_master',
+        [review],
+        { transaction },
+      );
+    }
+    if (!existingMapping) {
+      await queryInterface.bulkInsert(
+        'support_ticket_assigned_role_user_master',
+        [roleUser],
+        { transaction },
+      );
+    }
+
+    const restored = await this.getAssignedRoleMapping(ticketId, transaction);
+    if (
+      restored?.reviewId !== reviewId ||
+      restored.TicketRoleUserID !== roleUserId
+    ) {
+      throw new ConflictException(
+        'The recovered assignment mapping could not be verified.',
+      );
+    }
+    return restored;
+  }
+
+  private async getAssignedRoleMapping(
+    ticketId: number,
+    transaction: Transaction,
+    previousTo?: AssignmentRoleMapping,
+  ): Promise<AssignmentRoleMapping | undefined> {
+    const reviewRole = assignmentRoleKeySql('review.ToRole');
+    const mappingRole = assignmentRoleKeySql('mapping.ToRole');
+    const [mapping] = await this.sequelize.query<
+      AssignmentRoleMapping & { assigneeCount: number | string }
+    >(
+      `SELECT matched.*
+       FROM (
+         SELECT review.TicketAssignedReviewHistoryID AS reviewId,
+                mapping.TicketRoleUserID, mapping.UserID, mapping.UserName,
+                review.ToRole, mapping.RoleName, mapping.StateID, mapping.DistrictID,
+                mapping.MobileNo, ${reviewRole} AS roleKey,
+                COUNT(*) OVER (PARTITION BY review.TicketAssignedReviewHistoryID) AS assigneeCount
+         FROM support_ticket_assigned_review_master AS review
+         JOIN support_ticket_assigned_role_user_master AS mapping
+           ON mapping.SupportTicketID = review.SupportTicketID
+          AND mapping.TicketAssignedReviewHistoryID = review.TicketAssignedReviewHistoryID
+          AND BINARY (${mappingRole}) = BINARY (${reviewRole})
+         WHERE review.SupportTicketID = :ticketId AND review.IsTicketAssigned = 1
+           AND mapping.UserID <> '' AND mapping.ToRole <> ''
+           AND (:beforeReviewId IS NULL OR review.TicketAssignedReviewHistoryID < :beforeReviewId)
+       ) AS matched
+       WHERE :currentUserId IS NULL
+          OR BINARY matched.UserID <> BINARY :currentUserId
+          OR BINARY matched.roleKey <> BINARY :currentRole
+       ORDER BY matched.reviewId DESC, matched.TicketRoleUserID DESC
+       LIMIT 1`,
+      {
+        replacements: {
+          ticketId,
+          beforeReviewId: previousTo?.reviewId ?? null,
+          currentUserId: previousTo?.UserID ?? null,
+          currentRole:
+            previousTo?.ToRole === 'STATEADMIN'
+              ? 'STATE_GOVT_ADMIN'
+              : previousTo?.ToRole === 'STATEUSER'
+                ? 'STATE_GOVT_USER'
+                : previousTo?.ToRole ?? null,
+        },
+        transaction,
+        type: QueryTypes.SELECT,
+      },
+    );
+    if (mapping && Number(mapping.assigneeCount) > 1) {
+      throw new ConflictException(
+        'Multiple assignees found for an assignment review',
+      );
+    }
+    return mapping;
   }
 
   private async resolveSqlDistrictId(
@@ -1243,11 +1828,151 @@ export class TicketEscalationService {
         type: QueryTypes.SELECT,
       },
     );
-    if (!district) throw new Error('Invalid districtID');
+    if (!district) {
+      throw new BadRequestException(
+        'District ID was not found. Check districtID and try again.',
+      );
+    }
     return district.DistrictMasterID;
   }
+  private async updateAssignmentDetails(
+    assignment: {
+      SupportTicketID: number;
+      TicketStatusID: number | null;
+      TicketComment: string;
+      assignToName?: string;
+      AssignedDistrictID: number | null;
+      AssigneeStateID: string;
+      AssigneeMobileNo: string;
+    },
+    current: AssignmentRoleMapping,
+    transaction: Transaction,
+  ): Promise<AssignmentReviewRecords> {
+    const replacements = {
+      ticketId: assignment.SupportTicketID,
+      reviewId: current.reviewId,
+      roleUserId: current.TicketRoleUserID,
+      toRole: current.ToRole,
+      statusId: assignment.TicketStatusID,
+      description: assignment.TicketComment || null,
+      userName: assignment.assignToName || null,
+      districtId: assignment.AssignedDistrictID,
+      stateId: assignment.AssigneeStateID || null,
+      mobileNo: assignment.AssigneeMobileNo || null,
+    };
+    await this.sequelize.query(
+      `UPDATE support_ticket_assigned_review_master
+       SET TicketStatusID = COALESCE(:statusId, TicketStatusID),
+           TicketDescription = COALESCE(:description, TicketDescription)
+       WHERE SupportTicketID = :ticketId AND TicketAssignedReviewHistoryID = :reviewId`,
+      { replacements, transaction, type: QueryTypes.UPDATE },
+    );
+    await this.sequelize.query(
+      `UPDATE support_ticket_assigned_role_user_master
+       SET ToRole = :toRole,
+           UserName = COALESCE(:userName, UserName),
+           DistrictID = COALESCE(:districtId, DistrictID),
+           StateID = COALESCE(:stateId, StateID),
+           MobileNo = COALESCE(:mobileNo, MobileNo)
+       WHERE SupportTicketID = :ticketId AND TicketAssignedReviewHistoryID = :reviewId
+         AND TicketRoleUserID = :roleUserId`,
+      { replacements, transaction, type: QueryTypes.UPDATE },
+    );
+    return this.loadAssignmentReviewRecords(
+      current.reviewId,
+      current.TicketRoleUserID,
+      transaction,
+    );
+  }
 
-  async InsertionIntoSql(payload: any, transaction?: any) {
+  async InsertionIntoSql(
+    payload: any,
+    transaction: Transaction,
+    previousMapping?: AssignmentRoleMapping,
+  ) {
+    const replacements = {
+      ticketId: payload.SupportTicketID,
+      assignedBy: payload.assignedBy,
+      assignedTo: payload.assignedTo,
+      ticketStatusId: payload.TicketStatusID,
+      description: '`' + payload.TicketComment + '`',
+      role: payload.AssigneRoleName,
+      toRole: previousMapping?.ToRole ?? payload.AssigneRoleName,
+      districtId: payload.AssignedDistrictID,
+      username: payload.assignToName,
+      mobileNo: payload.AssigneeMobileNo,
+      hasDocument: payload.HasDocument,
+    };
+
+    const [reviewId] = await this.sequelize.query(
+      `INSERT INTO support_ticket_assigned_review_master
+        (SupportTicketID, TicketHistoryDate, AgentUserID, TicketStatusID,
+         TicketDescription, IsReply, AttachmentPath, IsTicketAssigned,
+         HasDocument, ToRole, RoleName, InsertUserID, InsertDateTime)
+       VALUES (:ticketId, NOW(), :assignedBy, :ticketStatusId, :description,
+         0, '', 1, :hasDocument, :toRole, :role, :assignedBy, NOW())`,
+      { replacements, transaction, type: QueryTypes.INSERT },
+    );
+    const [roleUserId] = await this.sequelize.query(
+      previousMapping
+        ? `INSERT INTO support_ticket_assigned_role_user_master
+             (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+              DistrictID, DistrictName, MobileNo, StateID, StateName, BankID,
+              BankName, BranchID, BranchName, ToRole, RoleName, InsertUserID, InsertDateTime)
+           SELECT :reviewId, SupportTicketID, UserID, UserName, DistrictID,
+                  DistrictName, MobileNo, StateID, StateName, BankID, BankName,
+                  BranchID, BranchName, :toRole, :role, :assignedBy, NOW()
+           FROM support_ticket_assigned_role_user_master
+           WHERE TicketRoleUserID = :previousMappingId AND SupportTicketID = :ticketId`
+        : `INSERT INTO support_ticket_assigned_role_user_master
+             (TicketAssignedReviewHistoryID, SupportTicketID, UserID, UserName,
+              DistrictID, MobileNo, ToRole, RoleName, InsertUserID, InsertDateTime)
+           VALUES (:reviewId, :ticketId, :assignedTo, :username, :districtId, :mobileNo,
+                   :toRole, :role, :assignedBy, NOW())`,
+      {
+        replacements: {
+          ...replacements,
+          reviewId,
+          previousMappingId: previousMapping?.TicketRoleUserID,
+        },
+        transaction,
+        type: QueryTypes.INSERT,
+      },
+    );
+
+    return this.loadAssignmentReviewRecords(reviewId, roleUserId, transaction);
+  }
+
+  private async loadAssignmentReviewRecords(
+    reviewId: number,
+    roleUserId: number,
+    transaction: Transaction,
+  ): Promise<AssignmentReviewRecords> {
+    // Replicate the stored SQL values, including generated IDs and database defaults.
+    const [review] = await this.sequelize.query<
+      AssignmentReviewRecords['review']
+    >(
+      `SELECT * FROM support_ticket_assigned_review_master
+       WHERE TicketAssignedReviewHistoryID = :reviewId`,
+      { replacements: { reviewId }, transaction, type: QueryTypes.SELECT },
+    );
+    const [roleUser] = await this.sequelize.query<
+      AssignmentReviewRecords['roleUser']
+    >(
+      `SELECT * FROM support_ticket_assigned_role_user_master
+       WHERE TicketRoleUserID = :roleUserId`,
+      { replacements: { roleUserId }, transaction, type: QueryTypes.SELECT },
+    );
+    if (!review || !roleUser) {
+      throw new Error(
+        'Could not load the inserted assignment review and user mapping',
+      );
+    }
+
+    return { review, roleUser };
+  }
+
+  async InsertionIntoSql_01_12_2026(payload: any, transaction?: any) {
     console.log(payload, 'ss');
 
     try {
@@ -2432,31 +3157,65 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
       .trim();
   }
 
+  private getBucketAssignmentsPipeline(loginId: string | number) {
+    return [
+      {
+        $match: {
+          assignedBy: loginId.toString(),
+          SupportTicketID: { $ne: null },
+        },
+      },
+      { $sort: { AssignedDate: -1, _id: -1 } },
+      {
+        $group: {
+          _id: '$SupportTicketID',
+          latestAssignment: { $first: '$$ROOT' },
+        },
+      },
+      { $replaceRoot: { newRoot: '$latestAssignment' } },
+      {
+        $lookup: {
+          from: 'Ticket_Assignment',
+          localField: 'SupportTicketID',
+          foreignField: 'SupportTicketID',
+          pipeline: [
+            { $sort: { _assignmentOutboxId: -1, _id: -1 } },
+            { $limit: 1 },
+            { $project: { _id: 0, assignedBy: 1, assignedByName: 1 } },
+          ],
+          as: 'currentAssignment',
+        },
+      },
+      {
+        $match: {
+          currentAssignment: {
+            $not: {
+              $elemMatch: {
+                assignedBy: null,
+                assignedByName: assignmentRestoreActor,
+              },
+            },
+          },
+        },
+      },
+    ];
+  }
+
   async getBucketTicketCount(payload: any) {
     try {
       const { loginId } = payload;
-      const message = {
-        msg: '',
-        code: '',
-      };
-      let count;
-
-      const ticketCount = await this.db
+      const [result] = await this.db
         .collection('Ticket_Assignment_History')
-        .find({ assignedBy: loginId.toString() })
-        .count();
-
-      if (ticketCount === 0) {
-        message['msg'] = 'Success';
-        message['code'] = '0';
-        count = ticketCount;
-      } else {
-        message['msg'] = 'Success';
-        message['code'] = '1';
-        count = ticketCount;
-      }
-
-      return { data: count, message: message };
+        .aggregate<{ count: number }>([
+          ...this.getBucketAssignmentsPipeline(loginId),
+          { $count: 'count' },
+        ])
+        .toArray();
+      const count = result?.count ?? 0;
+      return {
+        data: count,
+        message: { msg: 'Success', code: count > 0 ? '1' : '0' },
+      };
     } catch (err) {
       console.log('Error while fetching bucket ticket count:', err);
       return { data: '', message: { msg: 'Error', code: '0' } };
@@ -2472,11 +3231,8 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
         code: '',
       };
       const pipeline = [
-        {
-          $match: {
-            assignedBy: loginId.toString(),
-          },
-        },
+        ...this.getBucketAssignmentsPipeline(loginId),
+        { $sort: { AssignedDate: -1, _id: -1 } },
         {
           $project: {
             _id: 0,
@@ -2499,6 +3255,7 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
             from: 'SLA_Ticket_listing',
             localField: 'SupportTicketID',
             foreignField: 'SupportTicketID',
+            pipeline: [{ $sort: { _id: -1 } }, { $limit: 1 }],
             as: 'Ticket',
           },
         },
@@ -2513,6 +3270,7 @@ Status              : ${syncedCount > 0 && failedCount > 0 ? 'PARTIAL' : failedC
             from: 'STATEMASTERDATA',
             localField: 'AssigneeStateID',
             foreignField: 'StateCodeAlpha',
+            pipeline: [{ $sort: { _id: -1 } }, { $limit: 1 }],
             as: 'State',
           },
         },
