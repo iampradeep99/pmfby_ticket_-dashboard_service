@@ -1192,7 +1192,7 @@ export class TicketEscalationService {
             TicketComment: ticketDescription || '',
             PreviousRoleId: previousRoleName,
             PreviousRoleName: roleMap[previousRoleName],
-            HasDocument=hasDocument
+            HasDocument: hasDocument,
           };
 
           const overwritten = await this.sequelize.transaction(
