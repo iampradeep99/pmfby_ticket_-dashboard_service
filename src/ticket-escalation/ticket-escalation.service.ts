@@ -2527,6 +2527,7 @@ export class TicketEscalationService {
                   AgentName: '$$record.AgentName',
                   CreatedBY: '$$record.CreatedBY',
                   GRCTagging: { $ifNull: ['$$record.GRCTagging', null] },
+                  IsAssignedTicket: '$$record.IsAssignedTicket',
                   CallingUserID: '$$record.CallingUserID',
                   CreatedAt: {
                     $dateToString: {
